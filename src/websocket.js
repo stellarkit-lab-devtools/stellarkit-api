@@ -110,7 +110,16 @@ function setupWebSocket(server) {
       return;
     }
 
+    let alive = true;
+    ws.on("pong", () => { alive = true; });
+    const pingTimer = setInterval(() => {
+      if (!alive) { cleanup(); ws.terminate(); return; }
+      alive = false;
+      try { ws.ping(); } catch (_) { cleanup(); ws.terminate(); }
+    }, Number(process.env.WS_PING_INTERVAL_MS) || 30000);
+
     const cleanup = () => {
+      clearInterval(pingTimer);
       // isClosed prevents double-cleanup when both "close" and "error" events fire for
       // the same disconnection. Set it immediately so any in-flight onmessage callbacks
       // that check isClosed will also see the closed state.
