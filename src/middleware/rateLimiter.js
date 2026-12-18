@@ -58,6 +58,7 @@ function rateLimitHandler(req, res, options) {
  * @returns {Function} Express middleware
  */
 function createLimiter({ max, message, keyGenerator }) {
+  const store = new rateLimit.MemoryStore();
   const limiterHandler = (req, res, _next, _options) => {
     const retryAfterSeconds = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000);
 
@@ -80,7 +81,8 @@ function createLimiter({ max, message, keyGenerator }) {
     });
   };
 
-  return rateLimit({
+  const limiter = rateLimit({
+    store,
     windowMs: RATE_LIMIT_WINDOW_MS,
     max,
     standardHeaders: false,
@@ -88,9 +90,23 @@ function createLimiter({ max, message, keyGenerator }) {
     keyGenerator: keyGenerator || undefined,
     handler: limiterHandler,
     skip: (req) => {
-      return req.path === "/health" || req.path === "/health/live" || req.path === "/health/ready";
+      const path = req.path.toLowerCase().replace(/\/$/, "");
+      return path === "/usage" || path === "/health" || path === "/health/live" || path === "/health/ready";
     },
   });
+  limiter.readUsage = async (req) => {
+    const key = keyGenerator ? keyGenerator(req) : req.ip;
+    const entry = await store.get(key);
+    const active = entry && entry.resetTime.getTime() > Date.now();
+    const used = active ? entry.totalHits : 0;
+    return {
+      limit: max,
+      used,
+      remaining: Math.max(0, max - used),
+      resetsAt: (active ? entry.resetTime : new Date(Date.now() + RATE_LIMIT_WINDOW_MS)).toISOString(),
+    };
+  };
+  return limiter;
 }
 
 const GLOBAL_MAX = parsePositiveInteger(
@@ -181,3 +197,9 @@ module.exports.RATE_LIMIT_WINDOW_MS = RATE_LIMIT_WINDOW_MS;
 module.exports.ACCOUNT_RATE_LIMIT_MAX = ACCOUNT_MAX;
 module.exports.API_KEY_RATE_LIMIT_MAX = API_KEY_MAX;
 module.exports.hashApiKey = hashApiKey;
+module.exports.getUsage = async (req) => {
+  const keyed = Boolean(req.headers["x-api-key"]);
+  const limiter = keyed ? apiKeyRateLimiter
+    : req.headers["x-account-id"] ? accountRateLimiter : globalRateLimiter;
+  return { identifiedBy: keyed ? "key" : "ip", ...await limiter.readUsage(req) };
+};

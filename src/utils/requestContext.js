@@ -26,6 +26,7 @@ function getRequestContext() {
  */
 function requestContextMiddleware(req, res, next) {
   const context = {
+    ...req.trace,
     requestId: req.requestId,
     method: req.method,
     route: (req.baseUrl || "") + (req.route && req.route.path ? req.route.path : (req.path || req.originalUrl || "")),

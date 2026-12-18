@@ -2,6 +2,7 @@ const { WebSocketServer } = require("ws");
 const logger = require("./utils/logger");
 const { streamingServer: stellarServer } = require("./config/stellar");
 const { formatLedgerSequence } = require("./utils/formatLedgerSequence");
+const { createMultiplexer } = require("./services/multiplexStream");
 
 /** Ledger paging tokens are numeric; "now" starts from the live edge. */
 const LEDGER_CURSOR_PATTERN = /^(now|\d+)$/;
@@ -18,12 +19,19 @@ const LEDGER_CURSOR_PATTERN = /^(now|\d+)$/;
  */
 function setupWebSocket(server) {
   const wss = new WebSocketServer({ noServer: true });
+  const multiplexWss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+  const multiplex = createMultiplexer(stellarServer);
+  const close = wss.close.bind(wss);
+  wss.close = (callback) => {
+    multiplexWss.close(() => close(callback));
+  };
 
   server.on("upgrade", (request, socket, head) => {
     // Handle path-based routing specifically for /stream/ledgers
     const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
-    if (url.pathname === "/stream/ledgers") {
-      wss.handleUpgrade(request, socket, head, (ws) => {
+    if (url.pathname === "/stream/ledgers" || url.pathname === "/stream") {
+      const target = url.pathname === "/stream" ? multiplexWss : wss;
+      target.handleUpgrade(request, socket, head, (ws) => {
         wss.emit("connection", ws, request);
       });
     } else {
@@ -32,6 +40,10 @@ function setupWebSocket(server) {
   });
 
   wss.on("connection", (ws, req) => {
+    if (new URL(req.url, "http://localhost").pathname === "/stream") {
+      multiplex(ws);
+      return;
+    }
     logger.info(`Client connected to /stream/ledgers from ${req.socket.remoteAddress}`);
 
     // Optional ?cursor= lets a reconnecting client resume after the last
