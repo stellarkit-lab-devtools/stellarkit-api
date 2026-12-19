@@ -1,5 +1,6 @@
 const rateLimit = require("express-rate-limit");
 const crypto = require("crypto");
+const { parseIpList } = require("../utils/ipCidr");
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const GLOBAL_RATE_LIMIT_MAX = 100;
@@ -7,6 +8,11 @@ const ACCOUNT_SUMMARY_RATE_LIMIT_MAX = 20;
 const ASSET_HOLDERS_RATE_LIMIT_MAX = 10;
 const DEFAULT_ACCOUNT_RATE_LIMIT_MAX = 500;
 const DEFAULT_API_KEY_RATE_LIMIT_MAX = 600;
+
+const rateLimitAllowlist = parseIpList(
+  process.env.RATE_LIMIT_ALLOWLIST,
+  "RATE_LIMIT_ALLOWLIST",
+);
 
 function parsePositiveInteger(value, fallback) {
   const parsed = Number.parseInt(value, 10);
@@ -57,7 +63,7 @@ function rateLimitHandler(req, res, options) {
  * @param {Function} [config.keyGenerator] - Custom key generator for rate limit key
  * @returns {Function} Express middleware
  */
-function createLimiter({ max, message, keyGenerator }) {
+function createLimiter({ max, message, keyGenerator, allowlist = rateLimitAllowlist }) {
   const store = new rateLimit.MemoryStore();
   const limiterHandler = (req, res, _next, _options) => {
     const retryAfterSeconds = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000);
@@ -90,6 +96,9 @@ function createLimiter({ max, message, keyGenerator }) {
     keyGenerator: keyGenerator || undefined,
     handler: limiterHandler,
     skip: (req) => {
+      if (allowlist && allowlist.size > 0 && allowlist.matches(req.ip)) {
+        return true;
+      }
       const path = req.path.toLowerCase().replace(/\/$/, "");
       return path === "/usage" || path === "/health" || path === "/health/live" || path === "/health/ready";
     },
@@ -197,6 +206,7 @@ module.exports.RATE_LIMIT_WINDOW_MS = RATE_LIMIT_WINDOW_MS;
 module.exports.ACCOUNT_RATE_LIMIT_MAX = ACCOUNT_MAX;
 module.exports.API_KEY_RATE_LIMIT_MAX = API_KEY_MAX;
 module.exports.hashApiKey = hashApiKey;
+module.exports.rateLimitAllowlist = rateLimitAllowlist;
 module.exports.getUsage = async (req) => {
   const keyed = Boolean(req.headers["x-api-key"]);
   const limiter = keyed ? apiKeyRateLimiter

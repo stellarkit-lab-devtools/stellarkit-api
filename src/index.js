@@ -43,6 +43,7 @@ const cacheTTL = require("./config/cacheConfig");
 const { cacheKey: buildCacheKey } = require("./utils/cacheKey");
 
 const rateLimiter = require("./middleware/rateLimiter");
+const ipBlocklist = require("./middleware/ipBlocklist");
 const { buildDisabledRoutesMiddleware } = require("./middleware/disabledRoutes");
 const readinessProbe = require("./services/readinessProbe");
 const restrictHttpMethods = require("./middleware/restrictHttpMethods");
@@ -268,6 +269,7 @@ app.use(
 app.use(requestLogger);
 const i18nMiddleware = require('./middleware/i18n');
 app.use(i18nMiddleware);
+app.use(ipBlocklist);
 app.use(metricsCollector);
 app.use(contentTypeValidator);
 app.use(bodySizeLimit);
