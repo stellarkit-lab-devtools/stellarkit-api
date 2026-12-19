@@ -23,6 +23,9 @@ const {
 } = require("@stellar/stellar-sdk");
 const { normalizeAsset } = require("../utils/asset");
 const { server } = require("../config/stellar");
+const { safeFetch } = require("../utils/safeFetch");
+const { resolveToml } = require("../utils/tomlResolver");
+const { StrKey } = require("@stellar/stellar-sdk");
 
 router.post("/muxed-address", (req, res, next) => {
   try {
@@ -1111,6 +1114,194 @@ router.get("/asset-contract-id", (req, res, next) => {
     });
   } catch (err) {
     next(err);
+  }
+});
+
+const FEDERATION_CACHE_TTL_MS = 5 * 60 * 1000;
+const FEDERATION_FETCH_TIMEOUT_MS = 5000;
+const FEDERATION_MAX_RESPONSE_BYTES = 100 * 1024;
+const federationCache = new Map();
+
+function createHttpError(statusCode, message, code) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  if (code) err.code = code;
+  return err;
+}
+
+function validateFederationDomain(rawDomain) {
+  if (typeof rawDomain !== "string") {
+    throw createValidationError("Query parameter 'domain' must be a DNS name.");
+  }
+  const domain = rawDomain.trim().toLowerCase();
+  if (domain.length === 0 || domain.length > 253) {
+    throw createValidationError("Query parameter 'domain' must be a valid DNS name (at most 253 characters).");
+  }
+  const labels = domain.split(".");
+  if (labels.length < 2) {
+    throw createValidationError("Query parameter 'domain' must be a valid DNS name.");
+  }
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63) {
+      throw createValidationError("Query parameter 'domain' must be a valid DNS name.");
+    }
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) {
+      throw createValidationError("Query parameter 'domain' must be a valid DNS name.");
+    }
+  }
+  return domain;
+}
+
+function validateFederationName(rawName) {
+  if (typeof rawName !== "string") {
+    throw createValidationError("Query parameter 'q' must be a federation address of the form name*domain.");
+  }
+  const q = rawName.trim();
+  const parts = q.split("*");
+  if (parts.length !== 2) {
+    throw createValidationError("Query parameter 'q' must be a federation address of the form name*domain.");
+  }
+  const [name, rawDomain] = parts;
+  if (name.length === 0 || name.length > 64 || !/^[A-Za-z0-9._-]+$/.test(name)) {
+    throw createValidationError("Federation address name is invalid.");
+  }
+  const domain = validateFederationDomain(rawDomain);
+  return { name, domain };
+}
+
+function parseFederationServerUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
+    throw createHttpError(404, "No FEDERATION_SERVER configured for this domain.", "FederationNotConfigured");
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch (_) {
+    throw createHttpError(502, "FEDERATION_SERVER is not a valid URL.", "FederationLookupFailed");
+  }
+  if (parsed.protocol !== "https:") {
+    throw createHttpError(502, "FEDERATION_SERVER must use https.", "FederationLookupFailed");
+  }
+  return parsed.toString();
+}
+
+async function fetchFederationServer(domain) {
+  let toml;
+  try {
+    toml = await resolveToml(domain);
+  } catch (_) {
+    throw createHttpError(404, "No FEDERATION_SERVER configured for this domain.", "FederationNotConfigured");
+  }
+  const rawServer = toml && typeof toml === "object" ? toml.FEDERATION_SERVER : undefined;
+  return parseFederationServerUrl(rawServer);
+}
+
+async function federationLookup(federationServer, params) {
+  const url = new URL(federationServer);
+  for (const [key, value] of Object.entries(params)) {
+    url.searchParams.set(key, value);
+  }
+  let response;
+  try {
+    response = await safeFetch(url.toString(), {
+      timeoutMs: FEDERATION_FETCH_TIMEOUT_MS,
+      maxBytes: FEDERATION_MAX_RESPONSE_BYTES,
+      maxRedirects: 0,
+    });
+  } catch (err) {
+    if (err && (err.code === "ResponseTooLarge" || /too large|maxBytes|size/i.test(err.message || ""))) {
+      throw createHttpError(502, "Federation server response exceeded the size limit.", "FederationLookupFailed");
+    }
+    throw createHttpError(502, "Federation lookup failed.", "FederationLookupFailed");
+  }
+  if (!response || response.status === 404) {
+    throw createHttpError(502, "Federation lookup failed.", "FederationLookupFailed");
+  }
+  if (response.status < 200 || response.status >= 300) {
+    throw createHttpError(502, "Federation lookup failed.", "FederationLookupFailed");
+  }
+  let body = response.data !== undefined ? response.data : response.body;
+  if (typeof body === "string") {
+    try {
+      body = JSON.parse(body);
+    } catch (_) {
+      throw createHttpError(502, "Federation server returned invalid JSON.", "FederationLookupFailed");
+    }
+  }
+  if (!body || typeof body !== "object") {
+    throw createHttpError(502, "Federation server returned an invalid response.", "FederationLookupFailed");
+  }
+  return body;
+}
+
+function normalizeFederationResult(query, body, federationServer) {
+  const accountId = body.account_id;
+  if (typeof accountId !== "string" || !StrKey.isValidEd25519PublicKey(accountId)) {
+    throw createHttpError(502, "Federation server returned an invalid account_id.", "FederationLookupFailed");
+  }
+  const memoType = body.memo_type === undefined || body.memo_type === null ? null : body.memo_type;
+  if (memoType !== null && !["text", "id", "hash"].includes(memoType)) {
+    throw createHttpError(502, "Federation server returned an invalid memo_type.", "FederationLookupFailed");
+  }
+  const memo = body.memo === undefined ? null : body.memo;
+  return { query, accountId, memoType, memo, federationServer };
+}
+
+/**
+ * GET /utils/federation/resolve
+ * Resolve a SEP-2 federation address (forward) or account ID (reverse).
+ *
+ * Query params:
+ *   - q: federation address ("alice*example.com") for type=name, or a G... account ID for type=id
+ *   - type: "name" (default) or "id"
+ *   - domain: required for type=id
+ *
+ * @returns {{ query, accountId, memoType, memo, federationServer }}
+ * @throws {Error} 400 on malformed query, 404 FederationNotConfigured, 502 FederationLookupFailed
+ */
+router.get("/federation/resolve", async (req, res, next) => {
+  try {
+    const { q, type, domain: rawDomain } = req.query;
+    const lookupType = type === undefined ? "name" : type;
+    if (lookupType !== "name" && lookupType !== "id") {
+      throw createValidationError("Query parameter 'type' must be 'name' or 'id'.");
+    }
+    if (typeof q !== "string" || q.trim() === "") {
+      throw createValidationError("Query parameter 'q' is required.");
+    }
+
+    let domain;
+    let lookupParams;
+    let query;
+    if (lookupType === "name") {
+      const parsed = validateFederationName(q);
+      domain = parsed.domain;
+      query = `${parsed.name}*${domain}`;
+      lookupParams = { type: "name", q: query };
+    } else {
+      const accountId = q.trim();
+      if (!StrKey.isValidEd25519PublicKey(accountId)) {
+        throw createValidationError("Query parameter 'q' must be a valid Stellar account ID (G...) for type=id.");
+      }
+      domain = validateFederationDomain(rawDomain);
+      query = accountId;
+      lookupParams = { type: "id", q: accountId, domain };
+    }
+
+    const cacheKey = `${lookupType}:${query}:${domain}`;
+    const cached = federationCache.get(cacheKey);
+    if (cached && Date.now() < cached.expires) {
+      return success(res, cached.value);
+    }
+
+    const federationServer = await fetchFederationServer(domain);
+    const body = await federationLookup(federationServer, lookupParams);
+    const result = normalizeFederationResult(query, body, federationServer);
+
+    federationCache.set(cacheKey, { value: result, expires: Date.now() + FEDERATION_CACHE_TTL_MS });
+    return success(res, result);
+  } catch (err) {
+    return next(err);
   }
 });
 

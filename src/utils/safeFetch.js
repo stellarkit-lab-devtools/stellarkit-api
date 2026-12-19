@@ -131,7 +131,7 @@ function resolveDns(hostname, lookup) {
   });
 }
 
-function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request }) {
+function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request, accept = "text/plain,*/*" }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -154,7 +154,7 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
         headers: {
           Host: port && port !== 443 ? `${hostname}:${port}` : hostname,
           "User-Agent": "StellarKit-API/1.0",
-          Accept: "text/plain,*/*",
+          Accept: accept,
         },
       },
       (res) => {
@@ -188,27 +188,39 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
 }
 
 /**
- * Fetch a stellar.toml over HTTPS with SSRF protections.
+ * Fetch an arbitrary HTTPS URL with SSRF protections.
  *
- * @param {string} homeDomain - Issuer home domain (no scheme or path).
- * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs.
- * @returns {Promise<string>} Raw TOML text.
+ * @param {string} targetUrl - Full https:// URL to fetch.
+ * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs,
+ *   maxBodyBytes, maxRedirects, accept.
+ * @returns {Promise<string>} Raw response body text.
  * @throws {SafeFetchError} Generic error for every failure mode.
  */
-async function safeFetchToml(
-  homeDomain,
+async function safeFetchUrl(
+  targetUrl,
   {
     dnsLookup = dns.lookup,
     request = https.request,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     maxBodyBytes = MAX_BODY_BYTES,
     maxRedirects = MAX_REDIRECTS,
+    accept = "text/plain,*/*",
   } = {},
 ) {
-  let hostname = normaliseDomain(homeDomain);
+  let parsed;
+  try {
+    parsed = new urlLib.URL(String(targetUrl));
+  } catch (_) {
+    fail();
+  }
+  if (!parsed || parsed.protocol !== "https:") fail();
+  if (parsed.username || parsed.password) fail();
+
+  let hostname = normaliseDomain(parsed.hostname);
   if (!hostname) fail();
-  let path = TOML_PATH;
-  let port = 443;
+  let path = `${parsed.pathname || "/"}${parsed.search || ""}`;
+  let port = parsed.port ? Number(parsed.port) : 443;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) fail();
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     // Every hop (including the first) resolves and vets DNS afresh.
@@ -224,7 +236,7 @@ async function safeFetchToml(
 
     let response;
     try {
-      response = await requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request });
+      response = await requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request, accept });
     } catch (_) {
       fail();
     }
@@ -253,8 +265,38 @@ async function safeFetchToml(
   fail();
 }
 
+/**
+ * Fetch a stellar.toml over HTTPS with SSRF protections.
+ *
+ * @param {string} homeDomain - Issuer home domain (no scheme or path).
+ * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs.
+ * @returns {Promise<string>} Raw TOML text.
+ * @throws {SafeFetchError} Generic error for every failure mode.
+ */
+async function safeFetchToml(
+  homeDomain,
+  {
+    dnsLookup = dns.lookup,
+    request = https.request,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    maxBodyBytes = MAX_BODY_BYTES,
+    maxRedirects = MAX_REDIRECTS,
+  } = {},
+) {
+  const hostname = normaliseDomain(homeDomain);
+  if (!hostname) fail();
+  return safeFetchUrl(`https://${hostname}${TOML_PATH}`, {
+    dnsLookup,
+    request,
+    timeoutMs,
+    maxBodyBytes,
+    maxRedirects,
+  });
+}
+
 module.exports = {
   safeFetchToml,
+  safeFetchUrl,
   safeFetch: safeFetchToml,
   SafeFetchError,
   isBlockedAddress,
