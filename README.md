@@ -5464,3 +5464,9 @@ END OF DOCUMENT
 Document status: Technical implementation specification.
 
 Important: This README describes the intended architecture and implementation requirements. Actual API routes, response schemas, and integration status must be verified against the existing repository before the implementation is considered complete.
+
+## Testing consumer integrations
+
+See [Testing your integration](docs/testing-your-integration.md) for HTTP mocks,
+testnet account setup, response shape checks, cache timing, and rate-limit advice.
+

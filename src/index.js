@@ -89,6 +89,8 @@ const app = express();
 // Disable server identification header for security
 app.disable("x-powered-by");
 app.use(requestIdMiddleware);
+app.use(require("./middleware/traceContext"));
+app.use(requestContextMiddleware);
 app.use(require("./middleware/urlLimits"));
 const { normalizeAmountFields } = require("./utils/response");
 
@@ -333,6 +335,15 @@ app.get("/health/ready", (_req, res) => {
 
 // ── API Key Authentication ─────────────────────────────────────────────────────
 app.use(apiKeyMiddleware);
+
+app.get("/usage", async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    res.json(await rateLimiter.getUsage(req));
+  } catch (err) {
+    next(err);
+  }
+});
 
 // ── Disabled Routes ──────────────────────────────────────────────────────────
 // Mount before route handlers so disabled routes never make upstream calls.
