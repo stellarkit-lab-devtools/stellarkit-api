@@ -84,6 +84,7 @@ This project is ideal for:
 - [Claimable Balances Guide](docs/claimable-balances-guide.md) - All claimable balance endpoints with curl examples, sample responses, eligible vs pending explanation, and a worked claim example
 - [Transaction Endpoints Guide](docs/transaction-endpoints.md) - Transaction and operation endpoints for building explorers and submission tools, with curl examples and usage patterns
 - [Rate Limiting](docs/rate-limiting.md) - Default limits, configuration, response headers, and retry strategies
+- [Limits Reference](docs/limits.md) - Every limit, cap and default in one table: per-route limits, batch sizes, query caps, body size, rate limits, timeouts, and cache TTLs, with source files and env-var overrides
 - [Rate Limiting Strategies Guide](docs/rate-limiting-strategies.md) - Practical guide for high-volume apps: request batching, caching, `?fresh=true` timing, endpoint polling priority, and a complete exponential backoff implementation
 - [Frequently Asked Questions (FAQ)](FAQ.md) - Common setup and contribution questions
 - [Utilities Guide](docs/utilities.md) - All utility endpoints with use cases, curl examples, and sample responses

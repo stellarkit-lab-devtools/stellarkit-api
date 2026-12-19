@@ -19,6 +19,7 @@
 const dns = require("dns");
 const https = require("https");
 const urlLib = require("url");
+const { addUpstreamDuration } = require("./serverTiming");
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const MAX_BODY_BYTES = 100 * 1024;
@@ -210,6 +211,12 @@ async function safeFetchToml(
   let path = TOML_PATH;
   let port = 443;
 
+  const startedAt = process.hrtime.bigint();
+  const recordDuration = () => {
+    const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+    addUpstreamDuration(elapsedMs);
+  };
+
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     // Every hop (including the first) resolves and vets DNS afresh.
     let addresses;
@@ -247,6 +254,7 @@ async function safeFetchToml(
     }
 
     if (response.status < 200 || response.status >= 300) fail();
+    recordDuration();
     return response.body;
   }
 

@@ -51,6 +51,7 @@ const { parsePaginationParams } = require("../utils/pagination");
 const { selectFields } = require("../utils/selectFields");
 const { cacheKey: buildCacheKey, isFresh } = require("../utils/cacheKey");
 const { formatLedgerSequence } = require("../utils/formatLedgerSequence");
+const { normalizeEffect } = require("../utils/effectNormalizer");
 
 
 const axios = require("axios");
@@ -9455,6 +9456,277 @@ const DATA_ENTRY_HISTORY_CACHE_TTL = 60; // seconds
  *   GET /account/GABC.../data-entry-history?key=settings&limit=100
  *   GET /account/GABC.../data-entry-history?decoded=false
  */
+// ---------------------------------------------------------------------------
+// Long-poll change feed (GET /account/:id/changes)
+// ---------------------------------------------------------------------------
+
+const LONGPOLL_DEFAULT_POLL_INTERVAL_MS = 2000;
+const LONGPOLL_JITTER_RATIO = 0.2;
+
+function parseLongPollPositiveInt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+    return null;
+  }
+  return parsed;
+}
+
+function getLongPollConfig() {
+  const maxWaitRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_WAIT_SECONDS,
+    25,
+  );
+  const maxPerIpRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_PER_IP,
+    5,
+  );
+  const maxTotalRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_TOTAL,
+    200,
+  );
+  return {
+    maxWaitSeconds: maxWaitRaw === null ? 25 : maxWaitRaw,
+    maxPerIp: maxPerIpRaw === null ? 5 : maxPerIpRaw,
+    maxTotal: maxTotalRaw === null ? 200 : maxTotalRaw,
+  };
+}
+
+// In-process counters for concurrent long-poll requests.
+const longPollActiveByIp = new Map();
+let longPollActiveTotal = 0;
+
+function longPollClientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.length > 0) {
+    return forwarded.split(",")[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+function acquireLongPollSlot(ip, config) {
+  const currentForIp = longPollActiveByIp.get(ip) || 0;
+  if (currentForIp >= config.maxPerIp || longPollActiveTotal >= config.maxTotal) {
+    return false;
+  }
+  longPollActiveByIp.set(ip, currentForIp + 1);
+  longPollActiveTotal += 1;
+  return true;
+}
+
+function releaseLongPollSlot(ip) {
+  const currentForIp = longPollActiveByIp.get(ip) || 0;
+  if (currentForIp <= 1) {
+    longPollActiveByIp.delete(ip);
+  } else {
+    longPollActiveByIp.set(ip, currentForIp - 1);
+  }
+  if (longPollActiveTotal > 0) longPollActiveTotal -= 1;
+}
+
+function longPollSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      resolve();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function longPollJitteredInterval() {
+  const jitter =
+    LONGPOLL_DEFAULT_POLL_INTERVAL_MS * LONGPOLL_JITTER_RATIO * (Math.random() * 2 - 1);
+  return Math.max(250, Math.round(LONGPOLL_DEFAULT_POLL_INTERVAL_MS + jitter));
+}
+
+/**
+ * GET /account/:id/changes
+ *
+ * Long-poll change feed. Returns effects for the account that occurred after
+ * ?cursor=, in ascending order, normalised like the effects endpoint.
+ *
+ * Query params:
+ *   - cursor (string, optional) — effect paging token to resume from; "now"
+ *     returns an empty change list plus the latest cursor.
+ *   - wait   (integer seconds, default 0, capped by LONGPOLL_MAX_WAIT_SECONDS)
+ *
+ * Response: { changes, nextCursor, waited }
+ */
+router.get("/:id/changes", async (req, res, next) => {
+  const { id } = req.params;
+  let slotAcquired = false;
+  let clientIp = null;
+
+  try {
+    validateAccountId(id);
+
+    // Long-polls must never be served from cache and must not be cut short by
+    // the global request-timeout middleware.
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.set("Pragma", "no-cache");
+    res.set("Expires", "0");
+    req.skipRequestTimeout = true;
+    req.isLongPoll = true;
+
+    const config = getLongPollConfig();
+
+    const rawWait = req.query.wait;
+    let waitSeconds = 0;
+    if (rawWait !== undefined && rawWait !== "") {
+      const parsedWait = Number(rawWait);
+      if (!Number.isFinite(parsedWait) || parsedWait < 0) {
+        const err = new Error(
+          "Query parameter 'wait': must be a non-negative number of seconds.",
+        );
+        err.isValidation = true;
+        err.status = 400;
+        err.field = "wait";
+        err.receivedValue = String(rawWait);
+        err.expectedFormat = "non-negative integer (seconds)";
+        throw err;
+      }
+      waitSeconds = Math.min(Math.floor(parsedWait), config.maxWaitSeconds);
+    }
+
+    const rawCursor = req.query.cursor;
+    let cursor = null;
+    let cursorIsNow = false;
+    if (rawCursor !== undefined && rawCursor !== "") {
+      const cursorStr = String(rawCursor);
+      if (cursorStr.toLowerCase() === "now") {
+        cursorIsNow = true;
+      } else if (!/^[0-9]+(-[0-9]+)?$/.test(cursorStr)) {
+        const err = new Error(
+          "Query parameter 'cursor': must be a valid effect paging token or 'now'.",
+        );
+        err.isValidation = true;
+        err.status = 400;
+        err.field = "cursor";
+        err.receivedValue = cursorStr;
+        err.expectedFormat = "effect paging token or 'now'";
+        throw err;
+      } else {
+        cursor = cursorStr;
+      }
+    }
+
+    clientIp = longPollClientIp(req);
+    if (!acquireLongPollSlot(clientIp, config)) {
+      const err = new Error("Too many concurrent long-poll requests.");
+      err.status = 429;
+      err.type = "TooManyLongPolls";
+      err.code = "TooManyLongPolls";
+      return res.status(429).json({
+        success: false,
+        error: {
+          type: "TooManyLongPolls",
+          code: "TooManyLongPolls",
+          message: err.message,
+        },
+      });
+    }
+    slotAcquired = true;
+
+    // Verify the account exists before waiting.
+    await withHorizonTiming(req, () => server.loadAccount(id));
+
+    const startedAt = Date.now();
+    const deadline = startedAt + waitSeconds * 1000;
+
+    const abortController = new AbortController();
+    let disconnected = false;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        disconnected = true;
+        abortController.abort();
+      }
+    };
+    req.on("aborted", onClose);
+    res.on("close", onClose);
+
+    const fetchLatestCursor = async () => {
+      const page = await withHorizonTiming(req, () =>
+        server.effects().forAccount(id).order("desc").limit(1).call(),
+      );
+      const latest = (page.records || [])[0];
+      return latest ? latest.paging_token : null;
+    };
+
+    if (cursorIsNow) {
+      const latestCursor = await fetchLatestCursor();
+      req.off("aborted", onClose);
+      res.off("close", onClose);
+      return success(res, {
+        changes: [],
+        nextCursor: latestCursor,
+        waited: Date.now() - startedAt,
+      });
+    }
+
+    let changes = [];
+    let nextCursor = cursor;
+
+    const pollOnce = async () => {
+      let query = server.effects().forAccount(id).order("asc").limit(200);
+      if (cursor) query = query.cursor(cursor);
+      const page = await withHorizonTiming(req, () => query.call());
+      const records = page.records || [];
+      if (records.length > 0) {
+        changes = records.map((effect) => normalizeEffect(effect));
+        nextCursor = records[records.length - 1].paging_token;
+      }
+      return records.length > 0;
+    };
+
+    // Immediate first poll so changes already present are returned without delay.
+    let found = await pollOnce();
+
+    while (!found && !disconnected && Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const sleepMs = Math.min(longPollJitteredInterval(), remaining);
+      await longPollSleep(sleepMs, abortController.signal);
+      if (disconnected || abortController.signal.aborted) break;
+      if (Date.now() >= deadline) break;
+      found = await pollOnce();
+    }
+
+    req.off("aborted", onClose);
+    res.off("close", onClose);
+
+    if (disconnected) {
+      return;
+    }
+
+    return success(res, {
+      changes,
+      nextCursor,
+      waited: Date.now() - startedAt,
+    });
+  } catch (err) {
+    if (err && err.isValidation) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: err.type || "ValidationError",
+          message: err.message,
+        },
+      });
+    }
+    handleAccountNotFound(err, next, id);
+  } finally {
+    if (slotAcquired && clientIp !== null) {
+      releaseLongPollSlot(clientIp);
+    }
+  }
+});
+
 router.get("/:id/data-entry-history", async (req, res, next) => {
   try {
     const { id } = req.params;
