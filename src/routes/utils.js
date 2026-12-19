@@ -1,3 +1,4 @@
+const { declareParams } = require("../middleware/declareParams");
 const express = require("express");
 const { validateBody } = require("../middleware/validateBody");
 const schemas = require("../middleware/bodySchemas");
@@ -172,7 +173,7 @@ router.get("/friendbot/:accountId", async (req, res, next) => {
  * GET /utils/memo?type={type}&value={value}
  * Decode a raw Horizon memo into a human-friendly representation.
  */
-router.get("/memo", (req, res, next) => {
+router.get("/memo", declareParams(["type","value"]), (req, res, next) => {
   try {
     const { type, value } = req.query;
     const result = decodeMemo(type, value);
@@ -223,7 +224,7 @@ router.post("/validate-memo", validateBody(schemas.validateMemo), (req, res, nex
  * GET /utils/base64?encode=Hello
  * GET /utils/base64?decode=SGVsbG8=
  */
-router.get("/base64", (req, res, next) => {
+router.get("/base64", declareParams(["encode","decode"]), (req, res, next) => {
   try {
     const { encode, decode } = req.query;
     const hasEncode = typeof encode === "string";
@@ -274,7 +275,7 @@ router.get("/base64", (req, res, next) => {
  * GET /utils/convert?stroops={amount}
  * Convert between XLM and stroops without hitting Horizon.
  */
-router.get("/convert", (req, res, next) => {
+router.get("/convert", declareParams(["xlm","stroops"]), (req, res, next) => {
   try {
     const { xlm, stroops } = req.query;
     const hasXlm = xlm !== undefined;
@@ -327,7 +328,7 @@ function parseLedgerSequence(value) {
  * GET /utils/ledger-date?sequence={sequence}
  * Estimate the approximate date and time a Stellar ledger sequence was closed.
  */
-router.get("/ledger-date", async (req, res, next) => {
+router.get("/ledger-date", declareParams(["sequence"]), async (req, res, next) => {
   try {
     const sequence = parseLedgerSequence(req.query.sequence);
     const latestResponse = await server.ledgers().order("desc").limit(1).call();
@@ -361,7 +362,7 @@ router.get("/ledger-date", async (req, res, next) => {
  * @example
  * GET /utils/validate-asset?code=USDC
  */
-router.get("/validate-asset", (req, res, next) => {
+router.get("/validate-asset", declareParams(["code"]), (req, res, next) => {
   try {
     const { code } = req.query;
     if (code === undefined || code === null || code === "") {
@@ -425,7 +426,7 @@ router.get("/validate-asset", (req, res, next) => {
  * @example
  * GET /utils/validate-account?id=GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN
  */
-router.get("/validate-account", (req, res, next) => {
+router.get("/validate-account", declareParams(["id"]), (req, res, next) => {
   try {
     const { id } = req.query;
 
@@ -477,7 +478,7 @@ router.get("/validate-account", (req, res, next) => {
  * @example
  * GET /utils/validate-hash?hash=3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889
  */
-router.get("/validate-hash", (req, res, next) => {
+router.get("/validate-hash", declareParams(["hash"]), (req, res, next) => {
   try {
     const { hash } = req.query;
 
@@ -1113,4 +1114,29 @@ router.get("/asset-contract-id", (req, res, next) => {
   }
 });
 
+let reserveCache;
+router.get("/reserve-calculator", declareParams(["subentries","trustlines","offers","signers","dataEntries","sponsoring","sponsored"]), async (req, res, next) => {
+  try {
+    const names = ["subentries", "trustlines", "offers", "signers", "dataEntries", "sponsoring", "sponsored"];
+    const counts = {};
+    for (const name of names) {
+      const raw = req.query[name];
+      if (raw !== undefined && (typeof raw !== "string" || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw createValidationError(name + " must be a non-negative integer.");
+      counts[name] = raw === undefined ? 0 : Number(raw);
+    }
+    const parts = ["trustlines", "offers", "signers", "dataEntries"];
+    if (req.query.subentries !== undefined && parts.some(name => req.query[name] !== undefined)) throw createValidationError("Do not mix subentries and a breakdown.");
+    const subentries = req.query.subentries === undefined ? parts.reduce((sum, name) => sum + counts[name], 0) : counts.subentries;
+    if (subentries > 1000) throw createValidationError("Total subentries cannot exceed 1000.");
+    if (counts.sponsored > 2 + subentries) throw createValidationError("sponsored exceeds 2 + subentries.");
+    if (!reserveCache || Date.now() >= reserveCache.expires) {
+      const result = await server.ledgers().order("desc").limit(1).call();
+      const raw = result.records?.[0]?.base_reserve_in_stroops;
+      if (!/^\d+$/.test(String(raw))) throw new Error("Latest ledger has no valid base reserve.");
+      reserveCache = { value: BigInt(raw), expires: Date.now() + 300000 };
+    }
+    const minimum = (2n + BigInt(subentries) + BigInt(counts.sponsoring) - BigInt(counts.sponsored)) * reserveCache.value;
+    return success(res, { baseReserveXLM: formatStroopsToXlm(reserveCache.value), subentries, sponsoring: counts.sponsoring, sponsored: counts.sponsored, minimumBalanceXLM: formatStroopsToXlm(minimum), minimumBalanceStroops: minimum.toString() });
+  } catch (err) { next(err); }
+});
 module.exports = router;

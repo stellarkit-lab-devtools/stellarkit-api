@@ -1,3 +1,4 @@
+const { declareParams } = require("../middleware/declareParams");
 const express = require("express");
 const router = express.Router();
 const registerParamValidation = require("../middleware/validateRouteParams");
@@ -124,7 +125,7 @@ function mapLiquidityPool(pool) {
  * is preferred; page-based pagination is also supported for clients that do
  * not want to manage opaque Horizon paging tokens.
  */
-router.get("/", async (req, res, next) => {
+router.get("/", declareParams(["limit", "order", "cursor", "page", "fresh"]), async (req, res, next) => {
   try {
     const { limit, order, cursor: requestedCursor, page } = parsePaginationParams(req.query);
     const fresh = req.query.fresh === true || req.query.fresh === "true";

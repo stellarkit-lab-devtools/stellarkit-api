@@ -1,5 +1,19 @@
+const { declareParams } = require("../middleware/declareParams");
 const express = require("express");
 const router = express.Router();
+router.use((req, res, next) => {
+  const originalWrite = res.write;
+  let started = false;
+  res.write = function (...args) {
+    if (!started) {
+      started = true;
+      if (!res.headersSent) res.setHeader("X-Accel-Buffering", "no");
+      originalWrite.call(res, "retry: 3000\n\n");
+    }
+    return originalWrite.apply(res, args);
+  };
+  next();
+});
 const logger = require("../utils/logger");
 const registerParamValidation = require("../middleware/validateRouteParams");
 registerParamValidation(router);
@@ -79,7 +93,7 @@ const STREAM_ERROR_CODES = {
  * @example
  * GET /stream/transactions/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN
  */
-router.get("/transactions/:id", async (req, res, next) => {
+router.get("/transactions/:id", declareParams(["cursor"]), async (req, res, next) => {
   const { id } = req.params;
 
   // ── Validation Phase ────────────────────────────────────────────────────────
@@ -138,7 +152,7 @@ router.get("/transactions/:id", async (req, res, next) => {
   // ── SSE Setup ───────────────────────────────────────────────────────────────
   // Set SSE headers after validation passes
   res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -236,11 +250,8 @@ router.get("/transactions/:id", async (req, res, next) => {
       logger.warn({ accountId: id }, "Heartbeat sent to potentially stale connection");
     }
 
-    res.write(`event: heartbeat\n`);
-    res.write(`data: ${JSON.stringify({
-      timestamp: new Date().toISOString(),
-    })}\n\n`);
-  }, 25_000);
+    res.write(":keepalive\n\n");
+  }, (Number(process.env.STREAM_KEEPALIVE_MS) || 15000));
 
   // ── Client Disconnect Cleanup ───────────────────────────────────────────────
   req.on("close", () => {
@@ -275,9 +286,9 @@ router.get("/transactions/:id", async (req, res, next) => {
  * SSE Events:
  *   - payment: JSON with { type, amount, asset, from, to, timestamp, cursor }
  *     (the paging token is also sent as the SSE `id:`)
- *   - heartbeat comment (": ping"): every 30 seconds
+ *   - heartbeat comment (":keepalive"): every 30 seconds
  */
-router.get("/payments/:id", async (req, res, next) => {
+router.get("/payments/:id", declareParams(["cursor"]), async (req, res, next) => {
   const { id } = req.params;
 
   if (!StrKey.isValidEd25519PublicKey(id)) {
@@ -315,7 +326,7 @@ router.get("/payments/:id", async (req, res, next) => {
   }
 
   res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -387,8 +398,8 @@ router.get("/payments/:id", async (req, res, next) => {
       clearInterval(heartbeatInterval);
       return;
     }
-    res.write(": ping\n\n");
-  }, 30_000);
+    res.write(":keepalive\n\n");
+  }, (Number(process.env.STREAM_KEEPALIVE_MS) || 15000));
 
   req.on("close", () => {
     clearInterval(heartbeatInterval);
@@ -403,20 +414,21 @@ router.get("/payments/:id", async (req, res, next) => {
 router.get("/ledgers", async (req, res, next) => {
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
+    "Cache-Control": "no-cache, no-transform",
     "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
   });
 
   // Send initial keep-alive comment line
-  res.write(": keep-alive\n\n");
+  res.write(":keepalive\n\n");
 
   const heartbeat = setInterval(() => {
     if (res.writableEnded || res.destroyed) {
       clearInterval(heartbeat);
       return;
     }
-    res.write(": keep-alive\n\n");
-  }, 15000);
+    res.write(":keepalive\n\n");
+  }, Number(process.env.STREAM_KEEPALIVE_MS) || 15000);
 
   let closeHorizonStream;
 
