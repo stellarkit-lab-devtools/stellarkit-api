@@ -10092,6 +10092,155 @@ router.get("/:id/claimable-balance-eligibility", async (req, res, next) => {
 });
 
 /**
+ * GET /account/:id/can-trust/:assetCode/:assetIssuer
+ *
+ * Answers whether an account can open a trustline for a given asset right now,
+ * and what would happen next (issuer authorisation, revocability, clawback).
+ *
+ * Blockers:
+ *   - issuer_missing       — the issuer account does not exist on the network
+ *   - already_trusted      — the account already holds a trustline for the asset
+ *   - insufficient_reserve — spendable XLM is below one base reserve plus the fee
+ *   - subentry_limit       — the account already has 1000 subentries
+ *
+ * Warnings:
+ *   - issuer_must_authorize — the issuer has AUTH_REQUIRED set
+ *   - issuer_can_revoke     — the issuer has AUTH_REVOCABLE set
+ *   - clawback_enabled      — the issuer has AUTH_CLAWBACK_ENABLED set
+ *
+ * Returns 400 for a native asset or an invalid asset code/issuer, and 404 when
+ * the account does not exist.
+ *
+ * @example
+ *   GET /account/GABC.../can-trust/USDC/GA5Z...
+ */
+const MAX_SUBENTRIES = 1000;
+
+router.get("/:id/can-trust/:assetCode/:assetIssuer", async (req, res, next) => {
+  try {
+    const { id, assetCode, assetIssuer } = req.params;
+    validateAccountId(id);
+
+    const code = String(assetCode || "").trim();
+    const issuer = String(assetIssuer || "").trim();
+
+    if (
+      code.toLowerCase() === "xlm" ||
+      code.toLowerCase() === "native" ||
+      issuer.toLowerCase() === "native"
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: "Native assets cannot be trusted; a trustline is not required for XLM.",
+        },
+      });
+    }
+
+    validateAssetCode(code);
+    validateAccountId(issuer);
+
+    const account = await withHorizonTiming(req, () => server.loadAccount(id));
+
+    // Latest ledger supplies the current base reserve.
+    let baseReserveStroops = 5000000;
+    try {
+      const ledgers = await withHorizonTiming(req, () =>
+        server.ledgers().order("desc").limit(1).call(),
+      );
+      const latest = ledgers && ledgers.records && ledgers.records[0];
+      if (latest && latest.base_reserve_in_stroops !== undefined) {
+        baseReserveStroops = Number(latest.base_reserve_in_stroops);
+      } else if (latest && latest.base_reserve !== undefined) {
+        baseReserveStroops = Math.round(Number(latest.base_reserve) * 1e7);
+      }
+    } catch (_) {
+      // Fall back to the protocol default base reserve.
+    }
+
+    // Base fee (in stroops) for the change_trust operation.
+    let baseFeeStroops = 100;
+    try {
+      const feeStats = await withHorizonTiming(req, () => server.feeStats());
+      const fee = Number(
+        feeStats && feeStats.last_ledger_base_fee !== undefined
+          ? feeStats.last_ledger_base_fee
+          : feeStats && feeStats.base_fee,
+      );
+      if (Number.isFinite(fee) && fee > 0) baseFeeStroops = fee;
+    } catch (_) {
+      // Fall back to the protocol default base fee.
+    }
+
+    const nativeBalance = (account.balances || []).find((b) => isNativeAsset(b));
+    const totalXlmStroops = nativeBalance
+      ? Math.round(Number(nativeBalance.balance || 0) * 1e7)
+      : 0;
+    const sellingLiabilitiesStroops = nativeBalance
+      ? Math.round(Number(nativeBalance.selling_liabilities || 0) * 1e7)
+      : 0;
+
+    const subentryCount = Number(account.subentry_count || 0);
+    // An account holds two base reserves (itself + the account entry).
+    const minimumReserveStroops =
+      baseReserveStroops * 2 + baseReserveStroops * subentryCount;
+    const spendableStroops = Math.max(
+      0,
+      totalXlmStroops - sellingLiabilitiesStroops - minimumReserveStroops,
+    );
+
+    const requiredStroops = baseReserveStroops + baseFeeStroops;
+
+    const blockers = [];
+
+    // Issuer must exist.
+    let issuerAccount = null;
+    try {
+      issuerAccount = await withHorizonTiming(req, () => server.loadAccount(issuer));
+    } catch (err) {
+      if (err && err.response && err.response.status === 404) {
+        issuerAccount = null;
+      } else if (err && err.isAccountNotFound) {
+        issuerAccount = null;
+      } else {
+        throw err;
+      }
+    }
+    if (!issuerAccount) blockers.push("issuer_missing");
+
+    // Already trusted?
+    const alreadyTrusted = (account.balances || []).some(
+      (b) =>
+        isNonNativeAsset(b) &&
+        String(b.asset_code || "").toUpperCase() === code.toUpperCase() &&
+        b.asset_issuer === issuer,
+    );
+    if (alreadyTrusted) blockers.push("already_trusted");
+
+    if (spendableStroops < requiredStroops) blockers.push("insufficient_reserve");
+    if (subentryCount >= MAX_SUBENTRIES) blockers.push("subentry_limit");
+
+    const warnings = [];
+    const issuerFlags = (issuerAccount && issuerAccount.flags) || {};
+    if (issuerFlags.auth_required) warnings.push("issuer_must_authorize");
+    if (issuerFlags.auth_revocable) warnings.push("issuer_can_revoke");
+    if (issuerFlags.auth_clawback_enabled) warnings.push("clawback_enabled");
+
+    return success(res, {
+      canTrust: blockers.length === 0,
+      blockers,
+      warnings,
+      requiredXLM: parseStellarAmount(requiredStroops),
+      spendableXLM: parseStellarAmount(spendableStroops),
+      issuerRequiresAuthorization: !!issuerFlags.auth_required,
+    });
+  } catch (err) {
+    handleAccountNotFound(err, next, req.params.id);
+  }
+});
+
+/**
  * GET /account/:id/balance-velocity
  *
  * Analyzes the rate of change in an account's balances over rolling time windows.
