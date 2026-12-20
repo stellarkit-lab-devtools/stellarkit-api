@@ -1,6 +1,7 @@
 const { declareParams } = require("../middleware/declareParams");
 const express = require("express");
 const router = express.Router();
+const requireStreamAuth = require("../middleware/streamTokenAuth");
 router.use((req, res, next) => {
   const originalWrite = res.write;
   let started = false;
@@ -93,7 +94,7 @@ const STREAM_ERROR_CODES = {
  * @example
  * GET /stream/transactions/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN
  */
-router.get("/transactions/:id", declareParams(["cursor"]), async (req, res, next) => {
+router.get("/transactions/:id", requireStreamAuth, declareParams(["cursor"]), async (req, res, next) => {
   const { id } = req.params;
 
   // ── Validation Phase ────────────────────────────────────────────────────────
@@ -288,7 +289,7 @@ router.get("/transactions/:id", declareParams(["cursor"]), async (req, res, next
  *     (the paging token is also sent as the SSE `id:`)
  *   - heartbeat comment (":keepalive"): every 30 seconds
  */
-router.get("/payments/:id", declareParams(["cursor"]), async (req, res, next) => {
+router.get("/payments/:id", requireStreamAuth, declareParams(["cursor"]), async (req, res, next) => {
   const { id } = req.params;
 
   if (!StrKey.isValidEd25519PublicKey(id)) {
@@ -411,7 +412,7 @@ router.get("/payments/:id", declareParams(["cursor"]), async (req, res, next) =>
  * GET /stream/ledgers
  * Server-Sent Events endpoint that streams real-time live Stellar ledger updates.
  */
-router.get("/ledgers", async (req, res, next) => {
+router.get("/ledgers", requireStreamAuth, async (req, res, next) => {
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache, no-transform",

@@ -22,6 +22,18 @@ const SLOW_REQUEST_THRESHOLD_MS =
   parseInt(process.env.SLOW_REQUEST_THRESHOLD_MS, 10) || 2000;
 
 /**
+ * Redact the ?token= query parameter from a URL string so stream tokens
+ * never appear in log lines.
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+function redactStreamToken(url) {
+  if (typeof url !== "string") return url;
+  return url.replace(/((?:^|[?&])token=)[^&#]*/gi, "$1[REDACTED]");
+}
+
+/**
  * Validate and extract SDK version from X-StellarKit-SDK header.
  * Valid format: name/major.minor.patch[-+prerelease]
  * Maximum length: 64 characters
@@ -86,7 +98,7 @@ function requestLogger(req, res, next) {
 
       // Sanitize user-supplied values: path, query string, User-Agent, Referer, Origin
       const rawPath = req.originalUrl || req.url;
-      const path = sanitizeLogValue(redactSeeds(rawPath));
+      const path = sanitizeLogValue(redactStreamToken(redactSeeds(rawPath)));
       const query = sanitizeLogValue(req._parsedUrl && req._parsedUrl.query ? req._parsedUrl.query : '');
       const userAgent = sanitizeLogValue(req.headers['user-agent']);
       const referer = sanitizeLogValue(req.headers['referer']);

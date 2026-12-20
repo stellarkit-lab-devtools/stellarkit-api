@@ -148,6 +148,10 @@ const apiKeyMiddleware = (req, res, next) => {
     });
   }
 
+  // Stash the key hash on req so downstream handlers (e.g. /auth/stream-token)
+  // can bucket per-key operations without touching the plaintext key.
+  req.apiKeyHash = matchedKey.hash;
+
   // Key is valid and scoped for this route, proceed to next middleware
   next();
 };
