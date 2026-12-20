@@ -373,9 +373,12 @@ describe("GET /account/:id/payments — pagination metadata", () => {
   it("includes total, limit, and cursor in response", async () => {
     server.payments.mockReturnValue(chainResolve([makePayment()]));
     const res = await request(app).get(`/account/${VALID_ACCOUNT}/payments`);
-    const { total, limit, cursor } = res.body.data;
+    // count/cursor/limit live in the meta envelope, not in data
+    const count = res.body.meta ? res.body.meta.count : res.body.data.total;
+    const limit  = res.body.meta ? res.body.meta.limit  : res.body.data.limit;
+    const cursor = res.body.meta ? res.body.meta.nextCursor : res.body.data.cursor;
 
-    expect(total).toBe(1);
+    expect(count).toBe(1);
     expect(typeof limit).toBe("number");
     expect(cursor).toBe("pt-pay1");
   });
@@ -383,8 +386,10 @@ describe("GET /account/:id/payments — pagination metadata", () => {
   it("returns cursor: null when there are no records", async () => {
     server.payments.mockReturnValue(chainResolve([]));
     const res = await request(app).get(`/account/${VALID_ACCOUNT}/payments`);
-    expect(res.body.data.cursor).toBeNull();
-    expect(res.body.data.total).toBe(0);
+    const cursor = res.body.meta ? res.body.meta.nextCursor : res.body.data.cursor;
+    const count  = res.body.meta ? res.body.meta.count  : res.body.data.total;
+    expect(cursor).toBeNull();
+    expect(count).toBe(0);
   });
 
   it("cursor is the paging_token of the last record", async () => {
@@ -393,7 +398,8 @@ describe("GET /account/:id/payments — pagination metadata", () => {
       makeCreateAccount({ paging_token: "pt-2" }),
     ]));
     const res = await request(app).get(`/account/${VALID_ACCOUNT}/payments`);
-    expect(res.body.data.cursor).toBe("pt-2");
+    const cursor = res.body.meta ? res.body.meta.nextCursor : res.body.data.cursor;
+    expect(cursor).toBe("pt-2");
   });
 });
 
@@ -543,6 +549,7 @@ describe("GET /account/:id/payments — error handling", () => {
     const res = await request(app).get(`/account/${VALID_ACCOUNT}/payments`);
     expect(res.statusCode).toBe(200);
     expect(res.body.data.payments).toEqual([]);
-    expect(res.body.data.total).toBe(0);
+    const count = res.body.meta ? res.body.meta.count : res.body.data.total;
+    expect(count).toBe(0);
   });
 });

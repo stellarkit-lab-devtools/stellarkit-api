@@ -3,7 +3,7 @@
  *
  * Verifies that:
  *   - POST and PATCH without Content-Type: application/json → 415 with the
- *     correct error shape.
+ *     UnsupportedMediaType envelope (docsUrl + requestId included).
  *   - GET and DELETE are never blocked.
  *   - A correct Content-Type passes through.
  */
@@ -11,6 +11,7 @@
 const request = require("supertest");
 const express = require("express");
 const contentTypeValidator = require("../../src/middleware/contentTypeValidator");
+const { getDocsUrl } = require("../../src/utils/errorTypes");
 
 // Minimal app that applies the middleware and then echoes 200 ok.
 function buildApp() {
@@ -36,23 +37,45 @@ describe("contentTypeValidator middleware", () => {
     app = buildApp();
   });
 
+  const expectUnsupportedMediaTypeEnvelope = (res) => {
+    expect(res.statusCode).toBe(415);
+    expect(res.body.success).toBe(false);
+    expect(res.body.error.type).toBe("UnsupportedMediaType");
+    expect(res.body.error.message).toContain("application/json");
+    expect(res.body.error.docsUrl).toBe(getDocsUrl("UnsupportedMediaType"));
+    expect(res.body).toHaveProperty("requestId", null);
+  };
+
   // ── POST ────────────────────────────────────────────────────────────────────
 
   describe("POST requests", () => {
-    it("rejects a POST with no Content-Type header with 415", async () => {
-      const res = await request(app)
-        .post("/test")
-        .send("some body");
+    it("rejects a POST with no Content-Type header with 415", () => {
+    // Direct middleware invocation: supertest re-adds a default Content-Type
+    // for string bodies, so the truly absent header is exercised in isolation.
+    const status = jest.fn().mockReturnThis();
+    const json = jest.fn();
+    contentTypeValidator(
+      { method: "POST", headers: {}, is: () => false, requestId: "req-ct-1" },
+      { status, json },
+      jest.fn()
+    );
 
-      expect(res.statusCode).toBe(415);
-      expect(res.body).toEqual({
-        success: false,
-        error: {
-          type: "InvalidContentType",
-          message: "Content-Type must be application/json.",
-        },
-      });
-    });
+    expect(status).toHaveBeenCalledWith(415);
+    const body = json.mock.calls[0][0];
+    expect(body.success).toBe(false);
+    expect(body.error.type).toBe("UnsupportedMediaType");
+    expect(body.error.message).toContain("Content-Type header is missing");
+    expect(body.error.docsUrl).toBe(getDocsUrl("UnsupportedMediaType"));
+    expect(body.requestId).toBe("req-ct-1");
+  });
+
+  it("still rejects a supertest POST whose body implies a non-JSON Content-Type with 415", async () => {
+    const res = await request(app)
+      .post("/test")
+      .send("some body");
+
+    expectUnsupportedMediaTypeEnvelope(res);
+  });
 
     it("rejects a POST with Content-Type: text/plain with 415", async () => {
       const res = await request(app)
@@ -60,10 +83,8 @@ describe("contentTypeValidator middleware", () => {
         .set("Content-Type", "text/plain")
         .send("not json");
 
-      expect(res.statusCode).toBe(415);
-      expect(res.body.success).toBe(false);
-      expect(res.body.error.type).toBe("InvalidContentType");
-      expect(res.body.error.message).toBe("Content-Type must be application/json.");
+      expectUnsupportedMediaTypeEnvelope(res);
+      expect(res.body.error.message).toContain("text/plain");
     });
 
     it("rejects a POST with Content-Type: application/x-www-form-urlencoded with 415", async () => {
@@ -72,8 +93,7 @@ describe("contentTypeValidator middleware", () => {
         .set("Content-Type", "application/x-www-form-urlencoded")
         .send("key=value");
 
-      expect(res.statusCode).toBe(415);
-      expect(res.body.error.type).toBe("InvalidContentType");
+      expectUnsupportedMediaTypeEnvelope(res);
     });
 
     it("allows a POST with Content-Type: application/json", async () => {
@@ -89,21 +109,24 @@ describe("contentTypeValidator middleware", () => {
     it("rejects a POST with an empty body and no Content-Type with 415", async () => {
       const res = await request(app).post("/test");
 
-      expect(res.statusCode).toBe(415);
-      expect(res.body.error.type).toBe("InvalidContentType");
+      expectUnsupportedMediaTypeEnvelope(res);
     });
   });
 
   // ── PATCH ───────────────────────────────────────────────────────────────────
 
   describe("PATCH requests", () => {
-    it("rejects a PATCH with no Content-Type header with 415", async () => {
-      const res = await request(app)
-        .patch("/test")
-        .send("some body");
+    it("rejects a PATCH with no Content-Type header with 415", () => {
+      const status = jest.fn().mockReturnThis();
+      const json = jest.fn();
+      contentTypeValidator(
+        { method: "PATCH", headers: {}, is: () => false },
+        { status, json },
+        jest.fn()
+      );
 
-      expect(res.statusCode).toBe(415);
-      expect(res.body.error.type).toBe("InvalidContentType");
+      expect(status).toHaveBeenCalledWith(415);
+      expect(json.mock.calls[0][0].error.type).toBe("UnsupportedMediaType");
     });
 
     it("rejects a PATCH with Content-Type: text/xml with 415", async () => {
@@ -112,8 +135,7 @@ describe("contentTypeValidator middleware", () => {
         .set("Content-Type", "text/xml")
         .send("<xml/>");
 
-      expect(res.statusCode).toBe(415);
-      expect(res.body.error.type).toBe("InvalidContentType");
+      expectUnsupportedMediaTypeEnvelope(res);
     });
 
     it("allows a PATCH with Content-Type: application/json", async () => {

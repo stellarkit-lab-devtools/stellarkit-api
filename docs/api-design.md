@@ -25,7 +25,7 @@ All API endpoints must return a standardized JSON envelope.
 ### Success Envelope
 For successful operations, the root object must contain `success: true`. The core payload must be nested under the `data` key. Additional keys (like `meta`) can be placed at the root level alongside `success` and `data` for pagination or context metadata.
 
-Standard success responses are wrapped using the [success()](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/response.js#L9) helper function in [src/utils/response.js](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/response.js).
+Standard success responses are wrapped using the [success()](../src/utils/response.js) helper function in [src/utils/response.js](../src/utils/response.js).
 
 #### Success JSON Example
 ```json
@@ -45,7 +45,7 @@ Standard success responses are wrapped using the [success()](file:///c:/Users/ci
 Endpoints that return lists of records (e.g. transactions, operations, holders) support pagination. 
 
 ### Pagination Request Parameters
-StellarKit API uses pagination query parameters parsed and validated via the [parsePaginationParams()](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/pagination.js#L27) helper inside [src/utils/pagination.js](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/pagination.js):
+StellarKit API uses pagination query parameters parsed and validated via the [parsePaginationParams()](../src/utils/pagination.js) helper inside [src/utils/pagination.js](../src/utils/pagination.js):
 - `limit` (number, default: `10`, max: `200`): The maximum number of records to return.
 - `order` (string, default: `"desc"`): The sort order, either `"asc"` or `"desc"`.
 - `cursor` (string, optional): A unique paging token from a previous response to resume fetching from.
@@ -93,7 +93,7 @@ Stellar assets in StellarKit API are represented in a unified string identifier 
 - **Native Asset (Lumen):** Represented simply as `"XLM"`.
 - **Issued Assets (Credit):** Represented as `"CODE:ISSUER"`, where `CODE` is the asset code (1-12 alphanumeric characters) and `ISSUER` is the 56-character Stellar public key of the issuing account.
 
-Assets can be parsed into Stellar SDK Asset objects using the [parseStellarAsset()](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/asset.js#L11) utility in [src/utils/asset.js](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/asset.js).
+Assets can be parsed into Stellar SDK Asset objects using the [parseStellarAsset()](../src/utils/asset.js) utility in [src/utils/asset.js](../src/utils/asset.js).
 
 #### Asset JSON Example
 ```json
@@ -109,7 +109,7 @@ Assets can be parsed into Stellar SDK Asset objects using the [parseStellarAsset
 
 All timestamps in StellarKit API must be normalized to **ISO 8601 strings** in UTC (`YYYY-MM-DDTHH:mm:ss.sssZ`). If a timestamp value is missing or invalid, it must resolve to `null`.
 
-The standardization is handled using the [toISOTimestamp()](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/response.js#L30) helper function in [src/utils/response.js](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/response.js), which gracefully handles Unix timestamps in seconds, milliseconds, JavaScript Date objects, and ISO date strings.
+The standardization is handled using the [toISOTimestamp()](../src/utils/response.js) helper function in [src/utils/response.js](../src/utils/response.js), which gracefully handles Unix timestamps in seconds, milliseconds, JavaScript Date objects, and ISO date strings.
 
 #### Timestamp JSON Example
 ```json
@@ -127,7 +127,7 @@ Amounts on the Stellar ledger are internally handled as decimal strings with up 
 
 StellarKit API uses two conventions depending on whether the response is display-oriented or data-oriented:
 - **Raw/API Amounts:** Represented as flat decimal strings without formatting (e.g. `"10000.1234567"` or `"0.0000100"`).
-- **Formatted Display Amounts:** Represented with thousands separators (commas) while preserving all decimal digits (e.g. `"10,000.1234567"`). This formatting is applied in display-centric endpoints (such as XLM balances) using the [formatBalance()](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/formatBalance.js#L14) utility in [src/utils/formatBalance.js](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/formatBalance.js).
+- **Formatted Display Amounts:** Represented with thousands separators (commas) while preserving all decimal digits (e.g. `"10,000.1234567"`). This formatting is applied in display-centric endpoints (such as XLM balances) using the [formatBalance()](../src/utils/formatBalance.js) utility in [src/utils/formatBalance.js](../src/utils/formatBalance.js).
 - **Stroops:** Represented as integers. A stroop is the smallest unit of XLM (1 XLM = 10,000,000 stroops). Fees are often returned in both stroops and XLM decimals.
 
 #### Amount JSON Example
@@ -146,10 +146,10 @@ StellarKit API uses two conventions depending on whether the response is display
 
 ## 6. Error Shape
 
-If an API request fails, the root object must contain `success: false` and a detailed `error` object. The structure of the `error` object depends on the error type and is handled centrally by the [errorHandler()](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/middleware/errorHandler.js#L27) middleware in [src/middleware/errorHandler.js](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/middleware/errorHandler.js).
+If an API request fails, the root object must contain `success: false` and a detailed `error` object. The structure of the `error` object depends on the error type and is handled centrally by the [errorHandler()](../src/middleware/errorHandler.js) middleware in [src/middleware/errorHandler.js](../src/middleware/errorHandler.js).
 
 ### HorizonError
-Thrown when an operation fails on the Stellar Horizon network. It maps Horizon responses and translates standard Stellar transaction/operation result codes into plain-English instructions using [translateHorizonError()](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/horizonErrors.js#L30) from [src/utils/horizonErrors.js](file:///c:/Users/cisat/.antigravity-ide/stellarkit-api-1/src/utils/horizonErrors.js).
+Thrown when an operation fails on the Stellar Horizon network. It maps Horizon responses and translates standard Stellar transaction/operation result codes into plain-English instructions using [translateHorizonError()](../src/utils/horizonErrors.js) from [src/utils/horizonErrors.js](../src/utils/horizonErrors.js).
 - `type`: Always `"HorizonError"`.
 - `title`: Short summary of the error from Horizon.
 - `detail`: Detailed explanation from Horizon.
@@ -203,18 +203,50 @@ Thrown when request inputs (query params, path params, or request body) fail val
 }
 ```
 
-### PayloadTooLargeError
-Thrown when request body parsing limits are exceeded (e.g., maximum request body size exceeded).
-- `type`: Always `"PayloadTooLargeError"`.
-- `message`: Details about the size limit exceeded.
+### InvalidJson
+Thrown when a `Content-Type: application/json` request body does not parse as JSON (broken or truncated payloads).
+- `type`: Always `"InvalidJson"`.
+- `message`: Static — `"Request body is not valid JSON."`. The raw body and parser position detail are never echoed.
 
-#### PayloadTooLargeError JSON Example
+#### InvalidJson JSON Example
 ```json
 {
   "success": false,
   "error": {
-    "type": "PayloadTooLargeError",
-    "message": "Payload too large. Maximum request body size is 10kb."
+    "type": "InvalidJson",
+    "message": "Request body is not valid JSON."
+  }
+}
+```
+
+### PayloadTooLarge
+Thrown when request body parsing limits are exceeded (maximum request body size exceeded).
+- `type`: Always `"PayloadTooLarge"`.
+- `message`: Static — mentions the configured KB limit.
+
+#### PayloadTooLarge JSON Example
+```json
+{
+  "success": false,
+  "error": {
+    "type": "PayloadTooLarge",
+    "message": "Request body exceeds the maximum allowed size of 10KB."
+  }
+}
+```
+
+### UnsupportedMediaType
+Thrown when a body-carrying request uses an unsupported media type, charset, or content encoding.
+- `type`: Always `"UnsupportedMediaType"`.
+- `message`: Tells the caller to send `Content-Type: application/json` (charset utf-8, no `Content-Encoding`).
+
+#### UnsupportedMediaType JSON Example
+```json
+{
+  "success": false,
+  "error": {
+    "type": "UnsupportedMediaType",
+    "message": "Content-Type \"text/plain\" is not supported. Send Content-Type: application/json."
   }
 }
 ```

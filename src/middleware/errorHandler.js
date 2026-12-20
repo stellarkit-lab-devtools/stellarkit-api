@@ -13,6 +13,7 @@ const {
   HORIZON_TIMEOUT_MESSAGE,
   HORIZON_TIMEOUT_SUGGESTION,
   isHorizonTimeoutError,
+  makeHorizonTimeoutError,
 } = require("../utils/errors");
 const { NETWORK } = require("../config/stellar");
 const metrics = require("../services/metrics");
@@ -28,12 +29,11 @@ function isProduction() {
 
 /**
  * Strips internal implementation details from a message string when running
- * in production. Removes:
- *   - Absolute file paths (Windows and POSIX)
- *   - Stack frame lines ("at SomeFunction (file:line:col)")
+ * in production.
  *
- * In non-production environments the message is returned unchanged so
- * developers see the full error text in development / test runs.
+ * Removes Windows/POSIX absolute file paths and V8 stack-frame lines; when
+ * either is present the generic fallback is returned instead. In
+ * non-production environments the message is returned unchanged.
  *
  * @param {string} message - Raw error message that may contain internals.
  * @param {string} [fallback="An unexpected error occurred."] - Safe fallback for production.
@@ -43,9 +43,7 @@ function sanitizeMessage(message, fallback = "An unexpected error occurred.") {
   if (!isProduction()) return message;
   if (!message || typeof message !== "string") return fallback;
 
-  // Strip Windows absolute paths (C:\...) and POSIX absolute paths (/...)
   const hasFilePath = /([A-Za-z]:\\[^\s]+|\/[^\s]*\/[^\s]+)/.test(message);
-  // Strip stack frame lines produced by V8 ("    at Foo (bar.js:1:2)")
   const hasStackFrame = /^\s+at\s+/m.test(message);
 
   if (hasFilePath || hasStackFrame) return fallback;
@@ -229,7 +227,146 @@ function withTranslations(body, req) {
   return body;
 }
 
+/**
+ * Resolve the effective body-size limit in kilobytes for error messages.
+ *
+ * Mirrors src/middleware/bodySizeLimit.js resolution order:
+ *   MAX_BODY_SIZE_KB (numeric) → MAX_BODY_SIZE (legacy string) → 10 KB.
+ *
+ * @returns {number}
+ */
+function resolveMaxBodyKb() {
+  const kbEnv = process.env.MAX_BODY_SIZE_KB;
+  if (kbEnv !== undefined && kbEnv !== "") {
+    const parsed = parseFloat(kbEnv);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  const legacy = process.env.MAX_BODY_SIZE;
+  if (legacy !== undefined && legacy !== "") {
+    const normalized = String(legacy).trim().toLowerCase();
+    const mb = normalized.match(/^([0-9]*\.?[0-9]+)mb$/);
+    if (mb) return parseFloat(mb[1]) * 1024;
+    const kb = normalized.match(/^([0-9]*\.?[0-9]+)kb$/);
+    if (kb) return parseFloat(kb[1]);
+  }
+  return 10;
+}
+
+/**
+ * True when the error was raised because the client disconnected before the
+ * request finished (body-parser "request.aborted" or a socket reset). These
+ * must never produce a response: the peer is gone.
+ */
+function isAbortedRequest(err, req) {
+  if (req && req.aborted === true) return true;
+  if (!err) return false;
+  if (err.type === "request.aborted") return true;
+  const code = err.code || (err.cause && err.cause.code);
+  return code === "ECONNRESET";
+}
+
+/**
+ * Classify body-parser / JSON body errors into the fixed envelope responses
+ * mandated by the API contract.
+ *
+ * Messages are static strings: the parser's own message embeds raw body
+ * fragments and byte positions, and the request body itself may contain
+ * attacker-controlled content — neither may be echoed back to the client.
+ *
+ * @param {Error} err
+ * @returns {{ status: number, type: string, message: string, suggestion: string } | null}
+ */
+function classifyBodyParserError(err) {
+  if (!err) return null;
+
+  const type = err.type;
+  const status = err.status || err.statusCode;
+
+  // Malformed / truncated JSON payloads.
+  if (
+    type === "entity.parse.failed" ||
+    (err instanceof SyntaxError && status === 400)
+  ) {
+    return {
+      status: 400,
+      type: "InvalidJson",
+      message: "Request body is not valid JSON.",
+      suggestion: "Send a well-formed JSON document with Content-Type application/json.",
+    };
+  }
+
+  // Unsupported charset or content encoding (body-parser 415s).
+  if (type === "charset.unsupported" || type === "encoding.unsupported" || status === 415) {
+    return {
+      status: 415,
+      type: "UnsupportedMediaType",
+      message: "The request media type, charset, or content encoding is not supported.",
+      suggestion: "Send Content-Type application/json with charset utf-8 and no Content-Encoding.",
+    };
+  }
+
+  // Oversized request bodies.
+  if (type === "entity.too.large" || status === 413) {
+    const maxKb = resolveMaxBodyKb();
+    return {
+      status: 413,
+      type: "PayloadTooLarge",
+      message: `Request body exceeds the maximum allowed size of ${maxKb}KB.`,
+      suggestion: `Reduce the request body to ${maxKb}KB or less.`,
+    };
+  }
+
+  return null;
+}
+
 function errorHandler(err, req, res, next) {
+  // Aborted requests: the client is gone, so no response is produced and the
+  // event is only logged at debug level (never warn/error, never a stack).
+  if (isAbortedRequest(err, req)) {
+    logger.debug(
+      {
+        requestId: (req && req.requestId) || "-",
+        method: req && req.method,
+        path: req && redactSeeds(req.path),
+      },
+      "Client aborted the request before it completed."
+    );
+    if (res && !res.headersSent && typeof res.destroy === "function") {
+      res.destroy();
+    }
+    return;
+  }
+
+  // Body-parser failures: malformed JSON, unsupported charset/encoding and
+  // oversized bodies all map to typed envelope errors with fixed messages.
+  const bodyParserFailure = classifyBodyParserError(err);
+  if (bodyParserFailure) {
+    logError(bodyParserFailure.status, req, bodyParserFailure.message);
+    return errorResponse(res, bodyParserFailure.status, withRequestId({
+      success: false,
+      error: {
+        type: bodyParserFailure.type,
+        message: bodyParserFailure.message,
+        suggestion: bodyParserFailure.suggestion,
+      },
+    }, req));
+  }
+
+  // Errors whose message clearly indicates an upstream timeout degrade to the
+  // documented HorizonTimeout envelope rather than a generic 500/503. The
+  // match is deliberately narrow ("network timeout" / explicit Horizon
+  // timeouts) so unrelated messages containing the word "timeout" keep their
+  // existing typed mappings.
+  const rawMessage = err && typeof err.message === "string" ? err.message : "";
+  if (
+    /^network timeout$/i.test(rawMessage.trim()) ||
+    /horizon.*(timeout|timed out)/i.test(rawMessage)
+  ) {
+    // Promote plain timeout-looking failures onto the typed HorizonTimeout
+    // path below (which owns the canonical body shape and status).
+    err.isHorizonTimeout = true;
+  }
+
   if (isConnectionError(err)) {
     const ske = new StellarKitError(
       "Unable to connect to the Stellar Horizon node.",
@@ -335,27 +472,12 @@ function errorHandler(err, req, res, next) {
       error: {
         type: "InternalError",
         title: "Internal Server Error",
-        detail: sanitizeMessage(err.message),
+        // Runtime exception text can embed internals; production always
+        // substitutes the generic fallback detail.
+        detail: isProduction() ? "An unexpected error occurred." : err.message,
       },
     }, req));
   }
-  // Payload too large errors from body parsers
-  if (err.type === "entity.too.large" || err.status === 413) {
-    const maxBodySize = process.env.MAX_BODY_SIZE || "10kb";
-    const ske = new StellarKitError(
-      `Payload too large. Maximum request body size is ${maxBodySize}.`,
-      413,
-      "PayloadTooLargeError",
-      null,
-      `Reduce your request body size to under ${maxBodySize}.`
-    );
-    logError(413, req, ske.message);
-    return errorResponse(res, 413, withRequestId({
-      success: false,
-      error: ske.toJSON(),
-    }, req));
-  }
-
 // AccountNotFound errors (Horizon 404 on account lookup)
   // TransactionNotFound errors (Horizon 404 on transaction lookup)
   if (err.isTransactionNotFound) {
@@ -444,13 +566,14 @@ function errorHandler(err, req, res, next) {
   // InvalidAsset errors — thrown by validateAsset(code, issuer)
   if (err.isInvalidAsset) {
     logError(400, req, err.message);
+    const invalidAssetBody = {
+      type: "InvalidAsset",
+      message: err.message,
+      suggestion: err.suggestion ?? null,
+    };
     return errorResponse(res, 400, withRequestId({
       success: false,
-      error: {
-        type: "InvalidAsset",
-        message: err.message,
-        suggestion: err.suggestion || undefined,
-      },
+      error: invalidAssetBody,
     }, req));
   }
 
@@ -471,13 +594,47 @@ function errorHandler(err, req, res, next) {
   // InvalidTransactionHash errors — thrown by validateTransactionHash(hash)
   if (err.isInvalidTransactionHash) {
     logError(400, req, err.message);
+    const invalidHashBody = {
+      type: "InvalidTransactionHash",
+      message: err.message,
+    };
+    if (err.suggestion !== undefined && err.suggestion !== null) {
+      invalidHashBody.suggestion = err.suggestion;
+    }
     return errorResponse(res, 400, withRequestId({
       success: false,
-      error: {
-        type: "InvalidTransactionHash",
-        message: err.message,
-        suggestion: err.suggestion,
-      },
+      error: invalidHashBody,
+    }, req));
+  }
+
+  // InvalidCursor errors — thrown by validateCursor(cursor)
+  if (err.isInvalidCursor) {
+    logError(400, req, err.message);
+    const invalidCursorBody = {
+      type: "InvalidCursor",
+      message: err.message,
+      suggestion: err.suggestion || "Use the cursor returned in the previous response.",
+    };
+    return errorResponse(res, 400, withRequestId({
+      success: false,
+      error: invalidCursorBody,
+    }, req));
+  }
+
+  // InvalidLimit errors — thrown by validateLimit(limit, max)
+  if (err.isInvalidLimit) {
+    const max = Number.isInteger(err.maxLimit) && err.maxLimit > 0 ? err.maxLimit : 100;
+    const message = `limit must be a number between 1 and ${max}.`;
+    logError(400, req, message);
+    const invalidLimitBody = {
+      type: "InvalidLimit",
+      message,
+      suggestion: err.suggestion || "Provide a valid integer for the limit parameter, e.g. ?limit=20",
+      ...(err.receivedValue !== undefined ? { receivedValue: err.receivedValue } : {}),
+    };
+    return errorResponse(res, 400, withRequestId({
+      success: false,
+      error: invalidLimitBody,
     }, req));
   }
 
@@ -497,17 +654,20 @@ function errorHandler(err, req, res, next) {
   // ValidationError — duck-typed validation failures (isValidation flag)
   if (err.isValidation) {
     logError(400, req, err.message);
+    const validationBody = {
+      type: "ValidationError",
+      message: err.message,
+    };
+    if (err.details !== undefined) validationBody.details = err.details;
+    if (err.field !== undefined) validationBody.field = err.field;
+    if (err.receivedValue !== undefined) validationBody.receivedValue = err.receivedValue;
+    if (err.expectedFormat !== undefined) {
+      validationBody.expectedFormat = err.expectedFormat;
+      validationBody.suggestion = `Expected format: ${err.expectedFormat}`;
+    }
     return errorResponse(res, 400, withRequestId({
       success: false,
-      error: {
-        type: "ValidationError",
-        message: err.message,
-        details: err.details,
-        field: err.field,
-        receivedValue: err.receivedValue,
-        expectedFormat: err.expectedFormat,
-        suggestion: err.expectedFormat ? `Expected format: ${err.expectedFormat}` : undefined,
-      },
+      error: validationBody,
     }, req));
   }
 
@@ -525,16 +685,26 @@ function errorHandler(err, req, res, next) {
     }, req));
   }
 
-  // Fallback for any other error
-  const status = err.status || err.statusCode || 500;
-  const message = sanitizeMessage(err.message || "Internal Server Error");
+  // Fallback for any other error — statusCode takes precedence over status.
+  // Typed/status-carrying errors keep their (already safe) message in every
+  // environment; untyped plain Errors degrade to the generic fallback in
+  // production so arbitrary internals can never reach a client.
+  const status = err.statusCode || err.status || 500;
+  const typedError = Boolean(err.type || err.statusCode || err.status);
+  const message = typedError
+    ? err.message || "Internal Server Error"
+    : sanitizeMessage(err.message || "Internal Server Error");
   logError(status, req, err.message || "Internal Server Error");
+  const errorBody = {
+    type: err.type || "ServerError",
+    message,
+  };
+  if (err.suggestion !== undefined && err.suggestion !== null) {
+    errorBody.suggestion = err.suggestion;
+  }
   return errorResponse(res, status, withRequestId({
     success: false,
-    error: {
-      type: err.type || "ServerError",
-      message,
-    },
+    error: errorBody,
   }, req));
 }
 

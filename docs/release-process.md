@@ -50,7 +50,7 @@ tokens, recovery codes, or one-time passwords in issues or release notes.
 
 ### Breaking changes and migration
 - Affected endpoint/field, before → after, consumer action, introducing PR.
-- [Migration guide](docs/migrations.md) (replace with a link at the release tag).
+- [Migration guide](./migrations.md) (replace with a link at the release tag).
 
 ### Added
 - User-visible feature and PR.

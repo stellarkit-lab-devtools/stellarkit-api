@@ -1,5 +1,7 @@
 import { expectType, expectError, expectAssignable } from 'tsd';
 import { StellarKitClient, StellarKitError } from '../../stellarkit-client';
+import { watch as watchStandalone, deepEquals } from '../../watch';
+import type { WatchHandle, WatchOptions } from '../../watch';
 import type {
   HealthResponse,
   NetworkStatusResponse,
@@ -190,3 +192,35 @@ error.status = 500;
 
 // @ts-expect-error
 error.type = 'NewType';
+
+// Polling helper
+const watchHandle: WatchHandle = client.watch(async () => 1);
+expectType<WatchHandle>(watchHandle);
+watchHandle.stop();
+
+expectType<WatchHandle>(
+  client.watch(() => ({ fee: '100.0000000' }), {
+    intervalMs: 250,
+    maxIntervalMs: 5000,
+    immediate: false,
+    onChange: (next: { fee: string }, previous: { fee: string } | undefined) => {
+      expectType<{ fee: string } | undefined>(previous);
+      expectType<{ fee: string }>(next);
+    },
+  })
+);
+
+expectType<boolean>(deepEquals({ a: 1 }, { a: 1 }));
+
+expectType<WatchHandle>(watchStandalone(async () => 2));
+const typedOptions: WatchOptions<number> = {
+  intervalMs: 1000,
+  equals: (a: number, b: number) => a === b,
+};
+expectType<WatchOptions<number>>(typedOptions);
+
+// @ts-expect-error
+client.watch();
+
+// @ts-expect-error
+client.watch(() => 1, { intervalMs: 'fast' });

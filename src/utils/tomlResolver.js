@@ -1,4 +1,3 @@
-const { safeFetchToml } = require("./safeFetch");
 const cacheService = require("../services/cache");
 const cacheTTL = require("../config/cacheConfig");
 
@@ -171,6 +170,11 @@ function parseStellarToml(content) {
  * a machine-readable reason when the fetch or parse fails. This is the single
  * TOML fetching path shared by every consumer (including home-domain-check).
  *
+ * The document is always retrieved through the shared hardened helper
+ * (src/utils/safeFetch.js): HTTPS-only, SSRF-vetted DNS, redirect caps, a
+ * 5 second timeout and a 100 KB body cap. The helper is required at call time
+ * so tests can spy on the exported function.
+ *
  * @param {string} homeDomain - The home domain to fetch TOML from (e.g., "stellar.org")
  * @param {number} [timeout=5000] - Request timeout in milliseconds
  * @returns {Promise<{ toml: Object|null, reason: string|null }>}
@@ -178,21 +182,16 @@ function parseStellarToml(content) {
 async function fetchStellarTomlResult(homeDomain, timeout = 5000) {
   if (!homeDomain) return { toml: null, reason: "no_home_domain" };
 
-  let response;
+  let text;
   try {
-    const tomlUrl = `https://${homeDomain}/.well-known/stellar.toml`;
-    response = await axios.get(tomlUrl, {
-      timeout,
-      headers: {
-        "User-Agent": "StellarKit-API/1.0",
-      },
-    });
+    const { safeFetchToml } = require("./safeFetch");
+    text = await safeFetchToml(homeDomain, { timeoutMs: timeout });
   } catch (error) {
     return { toml: null, reason: "toml_unreachable" };
   }
 
   try {
-    const toml = parseStellarToml(response.data);
+    const toml = parseStellarToml(text);
     if (!toml || typeof toml !== "object" || Array.isArray(toml) || Object.keys(toml).length === 0) {
       return { toml: null, reason: "toml_invalid" };
     }
@@ -303,11 +302,13 @@ function normaliseStellarToml(raw) {
 
   return {
     ...rest,
-    documentation: documentation ? deepCamel(documentation) : null,
+    // Sections were already camel-cased by the single deepCamel pass above;
+    // a second pass would lowercase already-camel keys (orgName → orgname).
+    documentation,
     currencies,
-    validators: validators ? validators.map(deepCamel) : null,
-    accounts: accounts ? accounts.map(deepCamel) : null,
-    principals: principals ? principals.map(deepCamel) : null,
+    validators,
+    accounts,
+    principals,
   };
 }
 
@@ -378,4 +379,5 @@ module.exports = {
   normaliseStellarToml,
   fetchNormalisedToml,
   getAssetMetadataFromToml,
+  parseStellarToml,
 };

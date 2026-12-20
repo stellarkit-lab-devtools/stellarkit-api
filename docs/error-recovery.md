@@ -607,4 +607,4 @@ try {
 - [Error Codes](./error-codes.md) - Complete list of HTTP status codes and error types
 - [Error Reference](./error-reference.md) - Detailed error type definitions
 - [Rate Limiting](./rate-limiting.md) - API rate limits and strategies
-- [API Endpoints](./api-endpoints.md) - Endpoint-specific error behaviors
+- [API Design and Endpoints](./api-design.md) - Endpoint-specific error behaviors

@@ -299,6 +299,7 @@ async function resolveTrustlineToml(balance, issuerCache, tomlCache, includeMeta
     isAuthorized: balance.is_authorized,
     isAuthorizedToMaintainLiabilities:
       balance.is_authorized_to_maintain_liabilities,
+    toml,
     metadata: toml,
   };
 }

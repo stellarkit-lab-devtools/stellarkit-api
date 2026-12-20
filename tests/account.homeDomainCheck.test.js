@@ -6,7 +6,6 @@
 
 const express = require("express");
 const request = require("supertest");
-const axios = require("axios");
 const { Keypair } = require("@stellar/stellar-sdk");
 
 const ACCOUNT = Keypair.random().publicKey();
@@ -31,6 +30,7 @@ const { server } = require("../src/config/stellar");
 const accountRouter = require("../src/routes/account");
 const cacheService = require("../src/services/cache");
 const errorHandler = require("../src/middleware/errorHandler");
+const safeFetch = require("../src/utils/safeFetch");
 
 const app = express();
 app.use("/account", accountRouter);
@@ -76,7 +76,7 @@ describe("GET /account/:id/home-domain-check", () => {
   });
 
   it("returns listed=true and only this account's currencies", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: TOML_LISTED });
+    jest.spyOn(safeFetch, "safeFetchToml").mockResolvedValue(TOML_LISTED);
 
     const res = await request(app).get(`/account/${ACCOUNT}/home-domain-check`);
     expect(res.statusCode).toBe(200);
@@ -97,7 +97,7 @@ describe("GET /account/:id/home-domain-check", () => {
   });
 
   it("returns tomlFound=true but listed=false when the TOML lists another account", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: TOML_NOT_LISTED });
+    jest.spyOn(safeFetch, "safeFetchToml").mockResolvedValue(TOML_NOT_LISTED);
 
     const res = await request(app).get(`/account/${ACCOUNT}/home-domain-check`);
     expect(res.statusCode).toBe(200);
@@ -109,17 +109,17 @@ describe("GET /account/:id/home-domain-check", () => {
 
   it("reports no_home_domain without fetching a TOML", async () => {
     accountWithHomeDomain(null);
-    const get = jest.spyOn(axios, "get").mockResolvedValue({ data: TOML_LISTED });
+    const fetchSpy = jest.spyOn(safeFetch, "safeFetchToml").mockResolvedValue(TOML_LISTED);
 
     const res = await request(app).get(`/account/${ACCOUNT}/home-domain-check`);
     expect(res.statusCode).toBe(200);
     expect(res.body.data.tomlFound).toBe(false);
     expect(res.body.data.reason).toBe("no_home_domain");
-    expect(get).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("reports toml_unreachable rather than a 500", async () => {
-    jest.spyOn(axios, "get").mockRejectedValue(new Error("ENOTFOUND"));
+    jest.spyOn(safeFetch, "safeFetchToml").mockRejectedValue(new safeFetch.SafeFetchError());
 
     const res = await request(app).get(`/account/${ACCOUNT}/home-domain-check`);
     expect(res.statusCode).toBe(200);
@@ -128,7 +128,7 @@ describe("GET /account/:id/home-domain-check", () => {
   });
 
   it("reports toml_invalid for malformed TOML rather than a 500", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: "{{ this is not toml" });
+    jest.spyOn(safeFetch, "safeFetchToml").mockResolvedValue("{{ this is not toml");
 
     const res = await request(app).get(`/account/${ACCOUNT}/home-domain-check`);
     expect(res.statusCode).toBe(200);
@@ -137,7 +137,7 @@ describe("GET /account/:id/home-domain-check", () => {
   });
 
   it("caches successful results for five minutes", async () => {
-    const get = jest.spyOn(axios, "get").mockResolvedValue({ data: TOML_LISTED });
+    const fetchSpy = jest.spyOn(safeFetch, "safeFetchToml").mockResolvedValue(TOML_LISTED);
 
     const first = await request(app).get(`/account/${ACCOUNT}/home-domain-check`);
     const second = await request(app).get(`/account/${ACCOUNT}/home-domain-check`);
@@ -145,7 +145,7 @@ describe("GET /account/:id/home-domain-check", () => {
     expect(second.statusCode).toBe(200);
     expect(second.headers["x-cache"]).toBe("HIT");
     expect(second.body.data).toEqual(first.body.data);
-    expect(get).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   it("returns 404 for an unknown account", async () => {

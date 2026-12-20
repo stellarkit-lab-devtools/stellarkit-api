@@ -23,8 +23,12 @@ import {
   StellarKitNetworkError,
 } from "./http";
 import type { FetchFunction } from "./http";
+import { watch as createWatch } from "./watch";
+import type { WatchOptions, WatchHandle } from "./watch";
 export { StellarKitConfigurationError, StellarKitNetworkError } from "./http";
 export type { FetchFunction } from "./http";
+export { watch, deepEquals } from "./watch";
+export type { WatchOptions, WatchHandle, WatchAbortSignal } from "./watch";
 
 /**
  * Typed error thrown by StellarKitClient on non-2xx API responses.
@@ -102,6 +106,8 @@ export class StellarKitClient {
   private readonly _cacheMaxEntries: number;
   private readonly _cache: Map<string, { data: unknown; expiresAt: number }>;
   private readonly _inFlight: Map<string, Promise<unknown>>;
+  private readonly _hooks: ClientHooks | null;
+  private readonly _onHookError: HookErrorHandler | undefined;
 
   /**
    * Create a new StellarKit API client.
@@ -115,12 +121,19 @@ export class StellarKitClient {
    *   fetch.  Errors are never cached.  A per-call `{ fresh: true }` bypasses
    *   the cache.  This cache is local to this client instance only — other
    *   instances or server-side caches are unaffected.
+   * @param options.hooks - Optional lifecycle hooks (onRequest / onResponse /
+   *   onError) applied to every request made through this client.  Hook
+   *   failures never fail the SDK call; they are reported to onHookError.
+   * @param options.onHookError - Optional handler invoked when a hook itself
+   *   throws, receiving the error and the hook name.
    */
-  constructor({ baseUrl, apiKey, fetch: fetchImplementation, cache }: {
+  constructor({ baseUrl, apiKey, fetch: fetchImplementation, cache, hooks, onHookError }: {
     baseUrl: string;
     apiKey?: string;
     fetch?: FetchFunction;
     cache?: ClientCacheConfig;
+    hooks?: ClientHooks;
+    onHookError?: HookErrorHandler;
   }) {
     if (!baseUrl) {
       throw new Error("baseUrl is required");
@@ -133,6 +146,24 @@ export class StellarKitClient {
     this._cacheMaxEntries = cache?.maxEntries ?? 200;
     this._cache = new Map();
     this._inFlight = new Map();
+    this._hooks = hooks ?? null;
+    this._onHookError = onHookError;
+  }
+
+  /** @private Run one hook (or array of hooks) sequentially; never throws. */
+  private async _runHooks<T>(
+    hookName: "onRequest" | "onResponse" | "onError",
+    hooks: Hook<T> | Array<Hook<T>> | undefined,
+    value: T,
+  ): Promise<void> {
+    const list = Array.isArray(hooks) ? hooks : hooks ? [hooks] : [];
+    for (const hook of list) {
+      try {
+        await hook(value);
+      } catch (error) {
+        this._onHookError?.(error, hookName);
+      }
+    }
   }
 
   /**
@@ -185,20 +216,43 @@ export class StellarKitClient {
 
     const startedAt = Date.now();
     const promise = (async () => {
-      const response = await request(this.fetchImplementation, urlString, {
+      await this._runHooks("onRequest", this._hooks?.onRequest, {
+        url: urlString,
         method,
         headers,
-        body,
+        body: body as string | null | undefined,
+      });
+
+      let response;
+      try {
+        response = await request(this.fetchImplementation, urlString, {
+          method,
+          headers,
+          body: (body as string | null | undefined) ?? null,
+        });
+      } catch (error) {
+        await this._runHooks("onError", this._hooks?.onError, error as StellarKitError);
+        throw error;
+      }
+
+      const durationMs = Date.now() - startedAt;
+      await this._runHooks("onResponse", this._hooks?.onResponse, {
+        url: urlString,
+        method,
+        status: response.status,
+        durationMs,
       });
 
       const result = await response.json();
 
       if (!response.ok) {
-        throw new StellarKitError(
+        const apiError = new StellarKitError(
           result?.error?.message || response.statusText,
           response.status,
           result?.error?.type || "ApiError",
         );
+        await this._runHooks("onError", this._hooks?.onError, apiError);
+        throw apiError;
       }
 
       return result.data as T;
@@ -1022,6 +1076,37 @@ export class StellarKitClient {
    */
   async generateKeypair(): Promise<unknown> {
     return this._request("/utils/keypair");
+  }
+
+  // ── Polling ────────────────────────────────────────────────────────────────
+
+  /**
+   * Watch a value produced by repeatedly invoking `fetchFn`.
+   *
+   * Thin delegation over the standalone `watch` helper from `sdk/watch.ts`
+   * (also exported from this module). Polls never overlap, failures back off
+   * exponentially up to `maxIntervalMs`, and `onChange` fires only when the
+   * value differs from the previous poll.
+   *
+   * @param fetchFn - Producer of the polled value; may return a promise.
+   * @param options - {@link WatchOptions}: intervalMs (default 5000),
+   *   maxIntervalMs (default 60000), equals (deep equality), onChange,
+   *   onError, immediate (default true), signal.
+   * @returns A {@link WatchHandle} with a `stop()` method.
+   *
+   * @example
+   * ```ts
+   * const handle = client.watch(() => client.getFeeEstimate(), {
+   *   intervalMs: 5000,
+   *   onChange: (next, previous) => renderFee(next),
+   *   onError: (error) => console.error(error),
+   * });
+   * // later:
+   * handle.stop();
+   * ```
+   */
+  watch<T>(fetchFn: () => T | Promise<T>, options?: WatchOptions<T>): WatchHandle {
+    return createWatch(fetchFn, options);
   }
 
   // ── Stellar TOML ───────────────────────────────────────────────────────────

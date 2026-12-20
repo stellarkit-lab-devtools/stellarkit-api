@@ -511,6 +511,8 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/soroban/contract/:id/invoke-simulation", description: "Simulate a Soroban contract function invocation to estimate fees and resource usage without submitting to the network" },
         { method: "GET", path: "/soroban/contract/:id/token-info", description: "Token name, symbol and decimals for a Soroban contract via read-only simulation (detects Stellar Asset Contracts)" },
         { method: "POST", path: "/accounts/transaction-counts", description: "Batch transaction count lookup for up to 20 accounts including first and last transaction timestamps" },
+        { method: "GET", path: "/stellar-toml/:domain", description: "Fetch and parse stellar.toml for a domain (camelCase normalisation, cached)" },
+        { method: "GET", path: "/stellar-toml/:domain/report", description: "stellar.toml compliance report: HTTPS, Content-Type, 100KB size cap, CORS, TOML validity, VERSION, NETWORK_PASSPHRASE, currencies, accounts (cached)" },
         { method: "GET", path: "/liquidity-pools/:id", description: "Live Horizon liquidity pool details" },
         {
           method: "GET",

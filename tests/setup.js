@@ -8,6 +8,10 @@
 
 const cacheService = require("../src/services/cache");
 
+// Bound to the real timer implementation at load time so this settling hook
+// still resolves when a test file leaves Jest fake timers enabled.
+const realSetTimeout = setTimeout;
+
 // Flush cache after each test to prevent state leakage between tests
 afterEach(() => {
   cacheService.flush();
@@ -30,7 +34,7 @@ afterEach(() => {
 // This helps identify resource leaks
 afterEach(async () => {
   // Give any async operations a moment to complete
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => realSetTimeout(resolve, 0));
 });
 
 // Global beforeAll to ensure clean state

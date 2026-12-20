@@ -891,6 +891,6 @@ Solutions:
 ## Support
 
 For deployment issues:
-1. Check the [FAQ](FAQ.md)
+1. Check the [FAQ](../FAQ.md)
 2. Review [Error Reference](error-reference.md)
 3. Open an issue on [GitHub](https://github.com/stellarkit-lab-devtools/stellarkit-api/issues)

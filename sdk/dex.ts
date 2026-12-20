@@ -326,10 +326,7 @@ export class DexModule {
         "ValidationError",
       );
     }
-    return this._get<PaginatedResponse<Trade>>(`/account/${id}/trades`, {
-      limit: options?.limit,
-      cursor: options?.cursor,
-    });
+    return this._get<PaginatedResponse<Trade>>(`/account/${id}/trades${options?.limit !== undefined || options?.cursor !== undefined ? `?${new URLSearchParams(Object.fromEntries(Object.entries({ limit: options?.limit, cursor: options?.cursor }).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])))}`:''}`);
   }
 }
 import { request, resolveFetch } from "./http";

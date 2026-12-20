@@ -596,6 +596,12 @@ describe("Liquidity Pool Profitability API", () => {
         liquidityPoolId: jest.fn().mockReturnThis(),
         call: jest.fn().mockRejectedValue(error),
       });
+      server.trades.mockReturnValue({
+        forLiquidityPool: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        order: jest.fn().mockReturnThis(),
+        call: jest.fn().mockResolvedValue({ records: [] }),
+      });
 
       const res = await request(app).get(
         `/liquidity-pools/${poolId}/profitability`,

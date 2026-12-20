@@ -38,6 +38,7 @@ Issues with the **`Stellar Wave`** label are part of the Stellar Wave Program on
 - [Route Scaffold Generator](docs/route-generator.md) — generate route, test, registration, and README stubs
 
 - [Testing Guide](docs/testing.md) — how the test suite is structured, how to run tests, mocking patterns, and coverage expectations
+- [PR Review Checklist](docs/pr-review-checklist.md) — the short reviewer checklist for Wave PRs plus copy-paste review comments for the ten most common requests
 - [Getting Started for Contributors](docs/getting-started-for-contributors.md) — environment setup, codebase orientation, response conventions, first test, and PR submission for first-time (Wave) contributors
 - [Architecture Decision Records](docs/adr/README.md) — why responses use the `{ success, data | error }` envelope, why amounts are seven-decimal strings, and why all Stellar clients come from one shared config module
 
@@ -59,7 +60,7 @@ For a detailed overview of the project structure, conventions, and where to add 
 
 ## 📋 How to Contribute
 
-1. **Find an issue** — Check the [Issues tab](../../issues) for open tasks. If the issue has the `Stellar Wave` label, follow the [Stellar Wave Issues](#-stellar-wave-issues) rules before starting.
+1. **Find an issue** — Check the [Issues tab](https://github.com/stellarkit-lab-devtools/stellarkit-api/issues) for open tasks. If the issue has the `Stellar Wave` label, follow the [Stellar Wave Issues](#-stellar-wave-issues) rules before starting.
 2. **Comment or apply** — Leave a comment on the issue or apply via Drips Wave before starting.
 3. **Branch** — Create a branch: `git checkout -b feat/short-description` or `fix/short-description`.
 4. **Code** — Make your changes. Follow the existing patterns.
@@ -88,6 +89,7 @@ Changelog-worthy release notes go in [`CHANGELOG.md`](CHANGELOG.md). Reusable he
 
 ## ✅ PR Checklist
 
+- [ ] Every item in [docs/pr-review-checklist.md](docs/pr-review-checklist.md) has been walked through — scope vs. the issue's acceptance criteria, test depth, no stray artefacts (`git diff --stat`), repo conventions, docs updates, validation/secret handling, and upstream-call caps
 - [ ] `npm test` passes
 - [ ] New functionality has tests
 - [ ] Code follows existing patterns (async/await, centralised error handling)
@@ -135,4 +137,4 @@ This project uses ESLint with `eslint:recommended` rules.
 
 ## 💬 Questions?
 
-Open a [GitHub Discussion](../../discussions) or reach out on the [Stellar Discord](https://discord.gg/stellardev).
+Open a [GitHub Discussion](https://github.com/stellarkit-lab-devtools/stellarkit-api/discussions) or reach out on the [Stellar Discord](https://discord.gg/stellardev).

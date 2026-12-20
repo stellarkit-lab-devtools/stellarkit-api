@@ -191,12 +191,6 @@ const cacheTTL = {
     10000
   ),
 
-  /** /soroban/contract/:id/storage — instance storage changes only on invoke */
-  contractStorage: msToSeconds(
-    process.env.CACHE_TTL_CONTRACT_STORAGE_MS,
-    15000
-  ),
-
   /** /soroban/contract/:id/functions — contract ABI is immutable per WASM hash */
   contractFunctions: msToSeconds(
     process.env.CACHE_TTL_CONTRACT_FUNCTIONS_MS,
@@ -237,6 +231,12 @@ const cacheTTL = {
   poolActivity: msToSeconds(
     process.env.CACHE_TTL_POOL_ACTIVITY_MS,
     globalFallbackMs
+  ),
+
+  /** /stellar-toml/:domain and /stellar-toml/:domain/report — issuer TOML documents */
+  toml: msToSeconds(
+    process.env.CACHE_TTL_TOML_MS,
+    300000
   ),
 
   /** /account/:id/balance-velocity — payment history analysis, 30 s default */

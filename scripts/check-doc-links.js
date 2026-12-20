@@ -3,7 +3,7 @@
 /**
  * Documentation Link Checker
  * 
- * Scans README files, CONTRIBUTING.md and docs/**/*.md to verify:
+ * Scans README files, CONTRIBUTING.md and every markdown file under docs/ to verify:
  * - Relative links resolve to existing files
  * - #anchors match real headings using GitHub's slug rules
  * - External links are valid (with --external flag, HEAD-checked with timeout and concurrency of 5)
@@ -33,10 +33,28 @@ const SCAN_DIRS = [
   'docs',
 ];
 
+// Top-level directories skipped while scanning '.' (docs/ is scanned by its
+// own entry; tests/ contains deliberately broken link fixtures used by the
+// checker's unit tests; the rest are code or tooling directories).
+const SKIP_ROOT_DIRS = new Set([
+  'docs', 'tests', 'scripts', 'sdk', 'types', 'examples',
+  'coverage', 'node_modules', '.git', '.github', '.kilo',
+]);
+
+// Template files whose placeholder links are intentional.
+const SKIP_FILE_PATHS = new Set([
+  path.join('docs', 'adr', '0000-template.md'),
+]);
+
 /**
  * Generate GitHub-style slug from heading text
  * https://github.com/jneen/rouge/wiki/GitHub-Markdown-slugification
  */
+/** Remove fenced code blocks so sample snippets are not scanned for links. */
+function stripFencedCode(content) {
+  return content.replace(/```[\s\S]*?```/g, '');
+}
+
 function slugify(text) {
   return text
     .toLowerCase()
@@ -259,10 +277,11 @@ function getMarkdownFiles() {
         const fullPath = path.join(currentPath, entry.name);
         
         if (entry.isDirectory()) {
-          if (!entry.name.startsWith('.') && entry.name !== 'node_modules') {
+          if (!entry.name.startsWith('.') && entry.name !== 'node_modules' && !SKIP_ROOT_DIRS.has(entry.name)) {
             scanDir(fullPath);
           }
         } else if (entry.name.endsWith('.md')) {
+          if (SKIP_FILE_PATHS.has(path.relative(ROOT_DIR, fullPath))) continue;
           files.push(path.relative(ROOT_DIR, fullPath));
         }
       }
@@ -294,7 +313,7 @@ async function main() {
   for (const file of files) {
     const filePath = path.join(ROOT_DIR, file);
     const content = fs.readFileSync(filePath, 'utf-8');
-    const links = extractLinks(content, file);
+    const links = extractLinks(stripFencedCode(content), file);
     
     for (const link of links) {
       const { href, line, filePath: linkFilePath } = link;

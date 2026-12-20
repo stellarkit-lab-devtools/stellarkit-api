@@ -53,13 +53,75 @@ const requestBodySizeLimit = limit.expressLimit;
 const MAX_BODY_SIZE = limit.expressLimit;
 const MAX_BODY_SIZE_KB = limit.kb;
 
-// Capture raw body for webhook signature verification
-const bodySizeLimit = express.json({
+// Capture raw body for webhook signature verification. The declared body
+// encoding is client-controlled; decode defensively so an exotic charset or
+// encoding fails in the parser's own typed error path instead of throwing
+// inside this verify callback.
+const jsonParser = express.json({
   limit: EXPRESS_LIMIT,
   verify: (req, res, buf, encoding) => {
-    req.rawBody = buf.toString(encoding || "utf8");
+    try {
+      req.rawBody = buf.toString(encoding || "utf8");
+    } catch (_) {
+      req.rawBody = buf.toString("utf8");
+    }
   },
 });
+
+/**
+ * Pre-parse guard for declared charsets and content encodings.
+ *
+ * body-parser's charset/encoding rejection is not reachable for every
+ * client-supplied header combination, so the guarantee is enforced here:
+ * a JSON body declaring an unsupported charset, or a Content-Encoding the
+ * server cannot inflate, is rejected with the parser's own typed error
+ * shapes (charset.unsupported / encoding.unsupported at status 415) which
+ * the central error handler maps to UnsupportedMediaType.
+ */
+const SUPPORTED_BODY_CHARSETS = new Set(["utf-8", "utf8", "utf-16", "utf-16le", "utf-16be"]);
+const SUPPORTED_CONTENT_ENCODINGS = new Set(["", "identity", "gzip", "deflate"]);
+
+function makeUnsupportedBodyError(type) {
+  const err = new Error(
+    type === "charset.unsupported"
+      ? "The request declares a charset the JSON body parser does not support."
+      : "The request declares a content encoding the body parser does not support."
+  );
+  err.type = type;
+  err.status = 415;
+  err.statusCode = 415;
+  return err;
+}
+
+function guardDeclaredBodyEncoding(req, res, next) {
+  const contentTypeHeader = req.headers["content-type"];
+  if (typeof contentTypeHeader === "string" && contentTypeHeader.toLowerCase().includes("json")) {
+    const charsetMatch = contentTypeHeader.match(/charset=([^;\s]+)/i);
+    if (charsetMatch) {
+      const charset = charsetMatch[1].replace(/^"|"$/g, "").toLowerCase();
+      if (!SUPPORTED_BODY_CHARSETS.has(charset)) {
+        return next(makeUnsupportedBodyError("charset.unsupported"));
+      }
+    }
+  }
+
+  const contentEncoding = req.headers["content-encoding"];
+  if (typeof contentEncoding === "string") {
+    const encoding = contentEncoding.trim().toLowerCase();
+    if (!SUPPORTED_CONTENT_ENCODINGS.has(encoding)) {
+      return next(makeUnsupportedBodyError("encoding.unsupported"));
+    }
+  }
+
+  return next();
+}
+
+const bodySizeLimit = (req, res, next) => {
+  guardDeclaredBodyEncoding(req, res, (guardError) => {
+    if (guardError) return next(guardError);
+    return jsonParser(req, res, next);
+  });
+};
 
 module.exports = bodySizeLimit;
 

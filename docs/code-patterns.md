@@ -225,7 +225,8 @@ The handler already knows how to translate each kind of error:
 | Thrown error | Response |
 |---|---|
 | A Horizon or SDK error with `response.data` | Status mapped from the Horizon result code, with a human-readable translation |
-| `ECONNREFUSED`, `ENOTFOUND` or `ECONNRESET` | `503 HorizonUnavailable` |
+| `ECONNREFUSED` or `ENOTFOUND` | `503 HorizonUnavailable` |
+| Client aborts (`request.aborted`, `ECONNRESET`) | No response; debug-level log only |
 | A Horizon timeout | `504 HorizonTimeout` |
 | `StellarKitError` | Its own `statusCode`, `type` and `suggestion` |
 | `makeAccountNotFoundError()` | `404 AccountNotFound` |

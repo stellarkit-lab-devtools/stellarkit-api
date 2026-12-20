@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Account offer history endpoint: `GET /account/:id/offer-history`
 - Asset distribution and Gini coefficient endpoint: `GET /asset/:code/:issuer/distribution`
 - Network validators endpoint: `GET /network/validators`
+- stellar.toml compliance report endpoint: `GET /stellar-toml/:domain/report` — per-check pass/warn/fail report (HTTPS, Content-Type, size, CORS, TOML validity, passphrase, currencies, accounts) for issuers fixing their stellar.toml
+- Body-parser failures now return the typed error envelope: malformed or truncated JSON returns 400 `InvalidJson`, oversized bodies return 413 `PayloadTooLarge`, and unsupported charset, content encoding, or POST/PATCH media types return 415 `UnsupportedMediaType` (legacy identifiers `PayloadTooLargeError` and `InvalidContentType` remain documented aliases). Aborted requests produce no response and a debug-level log only; responses never echo raw bodies or parser position text.
+- SDK polling helper `client.watch(fetchFn, { intervalMs, equals, onChange, onError, immediate, signal, maxIntervalMs })` returning `{ stop() }`: non-overlapping polls, deep-equality change detection, exponential backoff with ±10% jitter capped at `maxIntervalMs`, and clean cancellation via `stop()` or an `AbortSignal`. Also exported standalone as `@stellarkit/client/watch`. Client lifecycle hooks (`onRequest`, `onResponse`, `onError`, `onHookError`) are now invoked on every request made through `StellarKitClient`.
+- Contributor PR review checklist guide at `docs/pr-review-checklist.md`, linked from `CONTRIBUTING.md`: the seven-point reviewer checklist, a convention-to-file map, and copy-paste review comments for the ten most common requests.
 
 ## [1.0.0] - 2026-05-27
 

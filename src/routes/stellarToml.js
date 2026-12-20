@@ -1,6 +1,7 @@
 const express = require("express");
 const { success } = require("../utils/response");
 const { fetchNormalisedToml } = require("../utils/tomlResolver");
+const { fetchTomlReport } = require("../services/tomlReport");
 const registerParamValidation = require("../middleware/validateRouteParams");
 
 const router = express.Router();
@@ -41,6 +42,57 @@ router.get("/", (req, res, next) => {
   err.statusCode = 400;
   err.isValidation = true;
   next(err);
+});
+
+/**
+ * GET /stellar-toml/:domain/report
+ * Builds a stellar.toml compliance report telling issuers exactly what to fix.
+ *
+ * The document is fetched through the shared hardened helper
+ * (src/utils/safeFetch.js) — HTTPS-only, SSRF-vetted DNS, redirect caps,
+ * 5 s timeout, 100 KB body cap — never a plain axios call.
+ *
+ * Response envelope data shape:
+ *   {
+ *     domain: string,
+ *     reachable: boolean,
+ *     checks: [{ id, status: "pass" | "warn" | "fail", message }],
+ *     summary: { pass, warn, fail }
+ *   }
+ *
+ * Checks cover HTTPS, Content-Type, the 100 KB size cap, the
+ * Access-Control-Allow-Origin: * header, TOML syntax, VERSION,
+ * NETWORK_PASSPHRASE (warn on mismatch with the configured network), every
+ * [[CURRENCIES]] entry (valid issuer, code of at most 12 alphanumerics),
+ * anchor_asset_type on is_asset_anchored entries, DOCUMENTATION.ORG_NAME
+ * (warn), and [[ACCOUNTS]] validity.
+ *
+ * Failures never leak internal error text or raw document content.
+ *
+ * Query params:
+ *   - fresh (boolean, default: false) — bypasses the cache when set to "true"
+ *
+ * Response headers:
+ *   - X-Cache: HIT / MISS, matching the /stellar-toml/:domain route
+ *
+ * Cache TTL: CACHE_TTL_TOML_MS (default 300 000 ms / 5 minutes).
+ *
+ * @example
+ * GET /stellar-toml/stellar.org/report
+ * GET /stellar-toml/testanchor.stellar.org/report?fresh=true
+ */
+router.get("/:domain/report", async (req, res, next) => {
+  try {
+    const domain = validateDomain(req.params.domain);
+    const fresh = req.query.fresh === true || req.query.fresh === "true";
+
+    const { report, cacheHit } = await fetchTomlReport(domain, fresh);
+
+    res.set("X-Cache", cacheHit ? "HIT" : "MISS");
+    return success(res, report);
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**

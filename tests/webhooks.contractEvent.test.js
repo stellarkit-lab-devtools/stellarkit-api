@@ -116,7 +116,8 @@ describe("POST /webhooks", () => {
       .send("not json");
 
     expect(res.statusCode).toBe(415);
-    expect(res.body.error.type).toBe("InvalidContentType");
+    expect(res.body.error.type).toBe("UnsupportedMediaType");
+    expect(res.body.error.message).toContain("application/json");
   });
 });
 

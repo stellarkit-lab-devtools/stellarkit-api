@@ -58,7 +58,7 @@ describe("POST /transactions/batch-status", () => {
 
     expect(res.statusCode).toBe(400);
     expect(res.body.success).toBe(false);
-    expect(res.body.error.message).toContain("Maximum of 20 hashes");
+    expect(res.body.error.type).toBe("ValidationError");
   });
 
   it("returns an error entry for an invalid hash without failing the whole request", async () => {

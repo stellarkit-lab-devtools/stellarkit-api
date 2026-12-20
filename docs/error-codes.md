@@ -63,7 +63,7 @@ This document lists all HTTP status codes returned by the StellarKit API, along 
 - Invalid account ID format (not 56 characters or doesn't start with G)
 - Invalid asset code (empty, too long, or contains special characters)
 - Invalid query parameters
-- Malformed request body
+- Malformed request body (`InvalidJson` when a `Content-Type: application/json` body does not parse)
 - Missing or non-numeric `?amount=` query param on `GET /dex/price-impact/:sellAsset/:buyAsset` (returns `ValidationError`)
 
 **Example scenario:** Requesting account details with an invalid account ID.
@@ -149,7 +149,7 @@ for details.
 **Description:** The request body exceeds the maximum allowed size.
 
 **When returned:**
-- POST/PUT request body is larger than the configured `MAX_BODY_SIZE` (default: 10kb)
+- POST/PUT request body is larger than the configured `MAX_BODY_SIZE_KB` (legacy `MAX_BODY_SIZE`; default 10 KB)
 
 **Example scenario:** Submitting a transaction with an extremely large memo or data payload.
 
@@ -159,12 +159,41 @@ for details.
 {
   "success": false,
   "error": {
-    "type": "PayloadTooLargeError",
-    "message": "Payload too large. Maximum request body size is 10kb.",
-    "suggestion": "Reduce your request body size to under 10kb."
+    "type": "PayloadTooLarge",
+    "message": "Request body exceeds the maximum allowed size of 10KB.",
+    "suggestion": "Reduce the request body to 10KB or less."
   }
 }
 ```
+
+---
+
+## 415 Unsupported Media Type
+
+**Description:** The request body cannot be parsed because of its media type, charset, or content encoding.
+
+**When returned:**
+- A POST/PATCH request without a `Content-Type` header, or with a media type other than `application/json`
+- A charset the JSON parser does not support (e.g. `charset=utf-7`)
+- A `Content-Encoding` the parser cannot inflate (e.g. `gzip`)
+
+**Example scenario:** Posting a form-encoded body to a JSON-only endpoint.
+
+**Sample response:**
+
+```json
+{
+  "success": false,
+  "error": {
+    "type": "UnsupportedMediaType",
+    "message": "Content-Type \"text/plain\" is not supported. Send Content-Type: application/json.",
+    "suggestion": "Send the JSON body with Content-Type: application/json."
+  }
+}
+```
+
+**Note:** responses never echo the raw request body or the parser's byte-position detail, and never include stack traces. Aborted requests (client disconnects) produce no response at all and are logged at debug level only.
+
 
 ---
 

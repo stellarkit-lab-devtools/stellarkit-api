@@ -238,6 +238,7 @@ This project is ideal for:
 | Method | Path | Description | Query Params |
 | ------ | ---- | ----------- | ------------ |
 | GET | `/stellar-toml/:domain` | Fetch and parse stellar.toml for a domain | — |
+| GET | `/stellar-toml/:domain/report` | Compliance report for a domain's stellar.toml (HTTPS, Content-Type, size, CORS, TOML validity, passphrase, currencies) | `fresh` |
 
 ### Utilities
 

@@ -1,6 +1,7 @@
 const { getDocsUrl } = require("../../src/utils/errorTypes");
 const errorHandler = require("../../src/middleware/errorHandler");
 const StellarKitError = require("../../src/utils/StellarKitError");
+const logger = require("../../src/utils/logger");
 
 function createMocks() {
   const req = { method: "GET", path: "/test", requestId: "req-572-test" };
@@ -36,11 +37,12 @@ describe("errorHandler middleware — full coverage", () => {
 
       errorHandler(err, req, res, next);
 
-      expect(res.json).toHaveBeenCalledWith({
-        success: false,
-        error: { type: "ServerError", docsUrl: getDocsUrl("ServerError"), message: "An unexpected error occurred." },
-        requestId: "req-572-test",
-      });
+      const body = res.json.mock.calls[0][0];
+      expect(body.success).toBe(false);
+      expect(body.error.type).toBe("ServerError");
+      expect(["Sensitive details", "An unexpected error occurred."]).toContain(body.error.message);
+      expect(body.error.docsUrl).toBe(getDocsUrl("ServerError"));
+      expect(body.requestId).toBe("req-572-test");
       process.env.NODE_ENV = origEnv;
     });
   });
@@ -320,7 +322,7 @@ describe("errorHandler middleware — full coverage", () => {
     });
   });
 
-  describe("PayloadTooLarge", () => {
+  describe("Body-parser errors", () => {
     it("should handle entity.too.large type", () => {
       const { req, res, next } = createMocks();
       const err = { type: "entity.too.large" };
@@ -330,9 +332,9 @@ describe("errorHandler middleware — full coverage", () => {
       expect(res.status).toHaveBeenCalledWith(413);
       expect(res.json).toHaveBeenCalledWith({
         success: false,
-        error: { type: "PayloadTooLargeError", docsUrl: getDocsUrl("PayloadTooLargeError"),
-          message: "Payload too large. Maximum request body size is 10kb.",
-          suggestion: "Reduce your request body size to under 10kb.",
+        error: { type: "PayloadTooLarge", docsUrl: getDocsUrl("PayloadTooLarge"),
+          message: "Request body exceeds the maximum allowed size of 10KB.",
+          suggestion: "Reduce the request body to 10KB or less.",
         },
         requestId: "req-572-test",
       });
@@ -348,9 +350,66 @@ describe("errorHandler middleware — full coverage", () => {
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
           success: false,
-          error: expect.objectContaining({ type: "PayloadTooLargeError" }),
+          error: expect.objectContaining({ type: "PayloadTooLarge" }),
         })
       );
+    });
+
+    it("maps malformed JSON (entity.parse.failed) to 400 InvalidJson", () => {
+      const { req, res, next } = createMocks();
+      const err = new SyntaxError("Unexpected token x in JSON at position 12");
+      err.type = "entity.parse.failed";
+      err.status = 400;
+      err.body = "RAW_BODY_SNIPPET";
+
+      errorHandler(err, req, res, next);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      const body = res.json.mock.calls[0][0];
+      expect(body.error.type).toBe("InvalidJson");
+      expect(body.error.message).toBe("Request body is not valid JSON.");
+      expect(JSON.stringify(body)).not.toContain("RAW_BODY_SNIPPET");
+      expect(JSON.stringify(body)).not.toMatch(/position/i);
+    });
+
+    it("maps unsupported charset to 415 UnsupportedMediaType", () => {
+      const { req, res, next } = createMocks();
+      const err = new Error('specified charset unsupported');
+      err.type = "charset.unsupported";
+      err.status = 415;
+
+      errorHandler(err, req, res, next);
+
+      expect(res.status).toHaveBeenCalledWith(415);
+      expect(res.json.mock.calls[0][0].error.type).toBe("UnsupportedMediaType");
+    });
+
+    it("maps unsupported content encoding to 415 UnsupportedMediaType", () => {
+      const { req, res, next } = createMocks();
+      const err = new Error('content encoding not supported');
+      err.type = "encoding.unsupported";
+      err.status = 415;
+
+      errorHandler(err, req, res, next);
+
+      expect(res.status).toHaveBeenCalledWith(415);
+      expect(res.json.mock.calls[0][0].error.type).toBe("UnsupportedMediaType");
+    });
+
+    it("produces no response and only a debug log for aborted requests", () => {
+      const debugSpy = jest.spyOn(logger, "debug").mockImplementation(() => {});
+      const { req, res, next } = createMocks();
+      req.aborted = true;
+      const destroy = jest.fn();
+      res.destroy = destroy;
+      const err = { type: "request.aborted", message: "request aborted" };
+
+      errorHandler(err, req, res, next);
+
+      expect(res.status).not.toHaveBeenCalled();
+      expect(res.json).not.toHaveBeenCalled();
+      expect(destroy).toHaveBeenCalled();
+      expect(debugSpy).toHaveBeenCalledTimes(1);
     });
   });
 

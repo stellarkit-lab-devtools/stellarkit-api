@@ -159,19 +159,27 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
       },
       (res) => {
         const status = res.statusCode || 0;
+        const headers = res.headers || {};
         const chunks = [];
         let size = 0;
 
         res.on("data", (chunk) => {
+          chunks.push(chunk);
           size += chunk.length;
           if (size > maxBodyBytes) {
             res.destroy();
-            finish(reject, new SafeFetchError());
-            return;
+            // Oversized documents are reported (status/headers/size) rather
+            // than thrown away, so callers can present a precise diagnostic.
+            finish(resolve, { status, headers, body: null, byteLength: size, truncated: true });
           }
-          chunks.push(chunk);
         });
-        res.on("end", () => finish(resolve, { status, headers: res.headers || {}, body: Buffer.concat(chunks).toString("utf8") }));
+        res.on("end", () => finish(resolve, {
+          status,
+          headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+          byteLength: size,
+          truncated: false,
+        }));
         res.on("error", () => finish(reject, new SafeFetchError()));
       },
     );
@@ -188,14 +196,19 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
 }
 
 /**
- * Fetch a stellar.toml over HTTPS with SSRF protections.
+ * Fetch a stellar.toml document over HTTPS with SSRF protections and return
+ * the full response metadata needed for compliance reporting:
+ *   { status, headers, body, byteLength, truncated }
+ *
+ * `truncated` is true when the body exceeded `maxBodyBytes`; `body` is then
+ * null and the caller must not attempt to parse it.
  *
  * @param {string} homeDomain - Issuer home domain (no scheme or path).
  * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs.
- * @returns {Promise<string>} Raw TOML text.
+ * @returns {Promise<{ status: number, headers: object, body: string|null, byteLength: number, truncated: boolean }>}
  * @throws {SafeFetchError} Generic error for every failure mode.
  */
-async function safeFetchToml(
+async function safeFetchTomlMeta(
   homeDomain,
   {
     dnsLookup = dns.lookup,
@@ -247,14 +260,29 @@ async function safeFetchToml(
     }
 
     if (response.status < 200 || response.status >= 300) fail();
-    return response.body;
+    return response;
   }
 
   fail();
 }
 
+/**
+ * Fetch a stellar.toml over HTTPS with SSRF protections.
+ *
+ * @param {string} homeDomain - Issuer home domain (no scheme or path).
+ * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs.
+ * @returns {Promise<string>} Raw TOML text.
+ * @throws {SafeFetchError} Generic error for every failure mode.
+ */
+async function safeFetchToml(homeDomain, options) {
+  const meta = await safeFetchTomlMeta(homeDomain, options);
+  if (!meta || meta.truncated || typeof meta.body !== "string") fail();
+  return meta.body;
+}
+
 module.exports = {
   safeFetchToml,
+  safeFetchTomlMeta,
   safeFetch: safeFetchToml,
   SafeFetchError,
   isBlockedAddress,

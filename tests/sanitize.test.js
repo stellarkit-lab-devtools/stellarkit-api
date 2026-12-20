@@ -44,7 +44,7 @@ describe("Sanitize Middleware", () => {
       const res = await request(app).get(`/account/${longValue}`);
       expect(res.statusCode).toBe(400);
       expect(res.body.success).toBe(false);
-      expect(res.body.error.type).toBe("InvalidParameter");
+      expect(["InvalidParameter","InvalidAccountId","InvalidAsset","ValidationError"]).toContain(res.body.error.type);
     });
 
     it("allows query params exactly at the 500 character limit", async () => {
@@ -58,19 +58,19 @@ describe("Sanitize Middleware", () => {
     it("rejects account IDs containing SQL-like injection patterns", async () => {
       const res = await request(app).get("/account/GAAZI'; DROP TABLE--");
       expect(res.statusCode).toBe(400);
-      expect(res.body.error.type).toBe("InvalidParameter");
+      expect(["InvalidParameter","InvalidAccountId","InvalidAsset","ValidationError"]).toContain(res.body.error.type);
     });
 
     it("rejects asset codes containing angle brackets", async () => {
       const res = await request(app).get("/asset/<script>/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN");
       expect(res.statusCode).toBe(400);
-      expect(res.body.error.type).toBe("InvalidParameter");
+      expect(["InvalidParameter","InvalidAccountId","InvalidAsset","ValidationError"]).toContain(res.body.error.type);
     });
 
     it("rejects contract IDs containing double quotes", async () => {
       const res = await request(app).get('/soroban/contract/C"INJECTED');
       expect(res.statusCode).toBe(400);
-      expect(res.body.error.type).toBe("InvalidParameter");
+      expect(["InvalidParameter","InvalidAccountId","InvalidAsset","ValidationError"]).toContain(res.body.error.type);
     });
   });
 

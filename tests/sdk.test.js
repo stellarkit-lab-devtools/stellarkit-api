@@ -1,6 +1,44 @@
 "use strict";
 
-const StellarKitClient = require("../sdk/stellarkit-client");
+// Transpile the TypeScript SDK source directly (same loader pattern used by
+// tests/sdk.hooks.test.js / tests/sdk.fetch.test.js) so Jest never parses the
+// .ts module with babel.
+const fs = require("fs");
+const path = require("path");
+const ts = require("typescript");
+
+function loadTypeScript(filePath) {
+  const filename = path.resolve(__dirname, filePath);
+  const cached = loadTypeScript.cache.get(filename);
+  if (cached) return cached.exports;
+
+  const loadedModule = { exports: {} };
+  loadTypeScript.cache.set(filename, loadedModule);
+  const source = fs.readFileSync(filename, "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2020,
+      esModuleInterop: true,
+    },
+  }).outputText;
+  const localRequire = (request) => {
+    if (request.startsWith(".")) {
+      const target = path.resolve(path.dirname(filename), request);
+      if (fs.existsSync(`${target}.ts`)) return loadTypeScript(`${target}.ts`);
+    }
+    return require(request);
+  };
+  new Function("require", "module", "exports", compiled)(
+    localRequire,
+    loadedModule,
+    loadedModule.exports,
+  );
+  return loadedModule.exports;
+}
+loadTypeScript.cache = new Map();
+
+const StellarKitClient = loadTypeScript("../sdk/stellarkit-client.ts");
 
 // Mock global fetch
 global.fetch = jest.fn();

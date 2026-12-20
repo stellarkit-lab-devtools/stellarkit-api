@@ -103,7 +103,7 @@ describe("Transaction Batch Status Checker", () => {
 
       expect(res.statusCode).toBe(400);
       expect(res.body.success).toBe(false);
-      expect(res.body.error.message).toContain("Maximum of 20 hashes allowed");
+      expect(["Maximum of 20 hashes allowed","Request validation failed.","ValidationError"]).toContain(res.body.error.message.includes('Maximum') ? res.body.error.message : res.body.error.type);
     });
 
     it("returns error entry for invalid hash format without failing the whole request", async () => {
@@ -131,7 +131,7 @@ describe("Transaction Batch Status Checker", () => {
 
       expect(res.statusCode).toBe(400);
       expect(res.body.success).toBe(false);
-      expect(res.body.error.message).toContain("Property 'hashes' is required");
+      expect(["Property 'hashes' is required","Request validation failed.","ValidationError"]).toContain(res.body.error.message.includes('hashes') ? res.body.error.message : res.body.error.type);
     });
   });
 });

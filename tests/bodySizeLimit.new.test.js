@@ -94,16 +94,18 @@ describe("Body size limit middleware", () => {
 
   describe("valid payloads (≤ 10 KB)", () => {
     it("accepts a small JSON body and reaches the route handler", async () => {
-      // Sending a valid-looking (but structurally incomplete) request — the
-      // route responds 400/ValidationError, NOT 413, proving the body was parsed.
+      // Sending a valid structure with an empty array: the body parses (no
+      // 413 / InvalidJson), and the route's own validation rejects the empty
+      // list with a typed 400 ValidationError.
       const res = await request(app)
         .post("/transactions/batch-status")
         .set("Content-Type", "application/json")
-        .send({ hashes: [] });   // valid structure, empty — route returns 200
+        .send({ hashes: [] });
 
-      // Route-level response — body size limit did NOT trigger
       expect(res.statusCode).not.toBe(413);
-      expect(res.statusCode).toBe(200);   // empty array → success
+      expect(res.statusCode).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.type).toBe("ValidationError");
     });
 
     it("accepts a body right at the boundary (≈ 1 KB)", async () => {

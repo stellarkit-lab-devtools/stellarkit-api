@@ -108,12 +108,12 @@ For full setup and first API calls, see [Getting Started](./getting-started.md).
 
 ## 4. Finding a good first issue
 
-1. Open the [Issues tab](../../issues) and look for the **`Stellar Wave`** label. That label means the issue is in the active Wave, carries point rewards, and must follow Wave rules.
+1. Open the [Issues tab](https://github.com/stellarkit-lab-devtools/stellarkit-api/issues) and look for the **`Stellar Wave`** label. That label means the issue is in the active Wave, carries point rewards, and must follow Wave rules.
 2. **Apply via Drips Wave before starting** — see [drips.network/wave/stellar](https://www.drips.network/wave/stellar).
 3. Your PR must be **merged before the current Wave ends** for points to count.
 4. Leave a comment on the issue or apply via Drips so maintainers know you are working on it.
 
-Good first issues are usually docs, error-message, validation, or single-endpoint fixes. Ask in [Discussions](../../discussions) or the [Stellar Discord](https://discord.gg/stellardev) if an issue description is unclear.
+Good first issues are usually docs, error-message, validation, or single-endpoint fixes. Ask in [Discussions](https://github.com/stellarkit-lab-devtools/stellarkit-api/discussions) or the [Stellar Discord](https://discord.gg/stellardev) if an issue description is unclear.
 
 ---
 

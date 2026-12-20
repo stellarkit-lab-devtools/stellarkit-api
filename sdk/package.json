@@ -17,6 +17,11 @@
       "import": "./dist/esm/soroban.js",
       "require": "./dist/cjs/soroban.js",
       "types": "./dist/cjs/soroban.d.ts"
+    },
+    "./watch": {
+      "import": "./dist/esm/watch.js",
+      "require": "./dist/cjs/watch.js",
+      "types": "./dist/cjs/watch.d.ts"
     }
   },
   "files": [

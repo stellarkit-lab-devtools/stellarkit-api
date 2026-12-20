@@ -44,6 +44,9 @@ Returned when a request parameter or body value fails validation.
 | Type                  | HTTP Status | Description                                                           |
 | --------------------- | ----------- | --------------------------------------------------------------------- |
 | `ValidationError`     | 400         | Input validation failed (invalid account ID, asset code, limit, etc.) |
+| `InvalidJson`          | 400         | Request body declared JSON but was not valid JSON                     |
+| `PayloadTooLarge`      | 413         | Request body exceeded the configured maximum size                     |
+| `UnsupportedMediaType` | 415         | Body media type, charset, or content encoding not supported            |
 | `HorizonError`        | varies      | Error propagated from the Stellar Horizon API                         |
 | `InsufficientReserve` | 422         | Account does not have enough XLM to cover the minimum reserve requirement |
 | `OfferNotFound`       | 404         | A specific offer was requested but does not exist on the network      |
@@ -307,7 +310,7 @@ Returned when the Stellar Horizon API returns an error. The response includes th
 
 ---
 
-## PayloadTooLargeError
+## PayloadTooLarge
 
 Returned when the request body exceeds the maximum allowed size.
 
@@ -319,14 +322,17 @@ Returned when the request body exceeds the maximum allowed size.
 {
   "success": false,
   "error": {
-    "type": "PayloadTooLargeError",
-    "message": "Payload too large. Maximum request body size is 10kb.",
-    "suggestion": "Reduce your request body size to under 10kb."
+    "type": "PayloadTooLarge",
+    "message": "Request body exceeds the maximum allowed size of 10KB.",
+    "suggestion": "Reduce the request body to 10KB or less."
   }
 }
 ```
 
-**Suggested fix:** Reduce the size of the request body. The default limit is 10 KB (configurable via `MAX_BODY_SIZE` environment variable).
+**Suggested fix:** Reduce the size of the request body. The default limit is 10 KB (configurable via the `MAX_BODY_SIZE_KB` environment variable; the legacy `MAX_BODY_SIZE` string is still honoured).
+
+> Legacy responses used the type `PayloadTooLargeError`; both identifiers link here. New code must emit `PayloadTooLarge`.
+
 
 ---
 
@@ -438,13 +444,37 @@ The supplied account address is not a valid Stellar public key.
 
 **Status:** `415`
 
-The request Content-Type is not supported.
+Removed. Use [`UnsupportedMediaType`](#unsupportedmediatype) instead; the legacy identifier links to the same section.
+
+### UnsupportedMediaType
+
+**Status:** `415`
+
+The request media type, charset, or content encoding is not supported. POST/PATCH bodies must be sent as `Content-Type: application/json` with charset utf-8 and no `Content-Encoding`.
+
+### InvalidJson
+
+**Status:** `400`
+
+The request body was declared as JSON but did not parse.
+
+### PayloadTooLarge
+
+**Status:** `413`
+
+The request body exceeded the maximum allowed size (`MAX_BODY_SIZE_KB`, default 10 KB).
 
 ### InvalidHorizonResponse
 
 **Status:** `502`
 
 Horizon returned a response that could not be interpreted.
+
+### InvalidCursor
+
+**Status:** `400`
+
+The supplied pagination cursor is not a valid Horizon paging token.
 
 ### InvalidLimit
 
