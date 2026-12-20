@@ -1,10 +1,19 @@
+"use strict";
+
 const request = require("supertest");
 const app = require("../src/index");
-
-const axios = require("axios");
 const cacheService = require("../src/services/cache");
 
-// The raw TOML text used across multiple tests
+jest.mock("../src/utils/safeFetch", () => {
+  const actual = jest.requireActual("../src/utils/safeFetch");
+  return { ...actual, safeFetchToml: jest.fn() };
+});
+
+const { safeFetchToml, SafeFetchError } = require("../src/utils/safeFetch");
+const tomlResolver = require("../src/utils/tomlResolver");
+
+// ── Shared fixture ────────────────────────────────────────────────────────────
+
 const SAMPLE_TOML = `
 VERSION="1.0.0"
 NETWORK_PASSPHRASE="Public Global Stellar Network ; September 2015"
@@ -34,13 +43,31 @@ name="sample"
 description="Sample account"
 `;
 
+function okBody(body) {
+  return { status: 200, body: body !== undefined ? body : SAMPLE_TOML, etag: null, lastModified: null };
+}
+
+// Counter used to give every test its own unique domain so the resolver
+// cache does not cross-contaminate between tests.
+let domainCounter = 0;
+function freshDomain() {
+  return `test${++domainCounter}.example.com`;
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
 describe("GET /stellar-toml", () => {
-  afterEach(() => {
-    jest.restoreAllMocks();
+  beforeEach(() => {
+    safeFetchToml.mockReset();
     cacheService.flush();
+    tomlResolver.resetForTests();
   });
 
-  // ── Validation ────────────────────────────────────────────────────────────
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // ── Validation ──────────────────────────────────────────────────────────
 
   it("returns 400 when domain is missing", async () => {
     const res = await request(app).get("/stellar-toml");
@@ -57,37 +84,30 @@ describe("GET /stellar-toml", () => {
   });
 
   it("returns 404 when stellar.toml is not found", async () => {
-    jest.spyOn(axios, "get").mockRejectedValue({
-      response: {
-        status: 404,
-        data: {},
-      },
-    });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockRejectedValueOnce(new SafeFetchError());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     expect(res.statusCode).toBe(404);
     expect(res.body.success).toBe(false);
     expect(res.body.error.message).toContain("stellar.toml not found");
   });
 
-  // ── Normalised shape ──────────────────────────────────────────────────────
+  // ── Normalised shape ────────────────────────────────────────────────────
 
   it("returns HTTP 200 with success:true on a valid domain", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
   });
 
   it("no snake_case or SCREAMING_SNAKE field names in the response", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     const json = JSON.stringify(res.body.data);
 
-    // No uppercase keys (SCREAMING_SNAKE) or snake_case should appear as
-    // object keys — we check by looking for the raw strings
     expect(json).not.toMatch(/"DOCUMENTATION":/);
     expect(json).not.toMatch(/"CURRENCIES":/);
     expect(json).not.toMatch(/"VALIDATORS":/);
@@ -98,9 +118,9 @@ describe("GET /stellar-toml", () => {
   });
 
   it("documentation section is camelCase", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     const { documentation } = res.body.data;
 
     expect(documentation).not.toBeNull();
@@ -111,9 +131,9 @@ describe("GET /stellar-toml", () => {
   });
 
   it("currencies array contains camelCase entries with a normalised asset field", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     const { currencies } = res.body.data;
 
     expect(Array.isArray(currencies)).toBe(true);
@@ -124,15 +144,14 @@ describe("GET /stellar-toml", () => {
     expect(currency).toHaveProperty("issuer", "GTESTISSUER");
     expect(currency).toHaveProperty("status", "live");
     expect(currency).toHaveProperty("name", "Test Token");
-    // The raw anchor_asset_type must be absent
     expect(currency).not.toHaveProperty("anchorAssetType");
     expect(currency).not.toHaveProperty("anchor_asset_type");
   });
 
   it("each currency has a standard asset { code, issuer, type } field", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     const currency = res.body.data.currencies[0];
 
     expect(currency.asset).toEqual({
@@ -143,9 +162,9 @@ describe("GET /stellar-toml", () => {
   });
 
   it("validators array is camelCase", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     const { validators } = res.body.data;
 
     expect(Array.isArray(validators)).toBe(true);
@@ -156,10 +175,9 @@ describe("GET /stellar-toml", () => {
   });
 
   it("optional sections absent from TOML are returned as null", async () => {
-    const minimalToml = `VERSION="1.0.0"\n`;
-    jest.spyOn(axios, "get").mockResolvedValue({ data: minimalToml });
-
-    const res = await request(app).get("/stellar-toml/minimal.com");
+    safeFetchToml.mockResolvedValueOnce(okBody("VERSION=\"1.0.0\"\n"));
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     const data = res.body.data;
 
     expect(data).toHaveProperty("documentation", null);
@@ -169,71 +187,71 @@ describe("GET /stellar-toml", () => {
     expect(data).toHaveProperty("principals", null);
   });
 
-  it("calls the TOML URL with the correct User-Agent header", async () => {
-    const spy = jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
+  it("safeFetchToml is called with the correct domain", async () => {
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    await request(app).get(`/stellar-toml/${domain}`);
 
-    await request(app).get("/stellar-toml/example.com");
-
-    expect(spy).toHaveBeenCalledWith(
-      "https://example.com/.well-known/stellar.toml",
-      expect.objectContaining({
-        timeout: 5000,
-        headers: expect.objectContaining({ "User-Agent": "StellarKit-API/1.0" }),
-      }),
-    );
+    expect(safeFetchToml).toHaveBeenCalledTimes(1);
+    expect(safeFetchToml.mock.calls[0][0]).toBe(domain);
   });
 
-  // ── Caching ───────────────────────────────────────────────────────────────
+  // ── Caching ─────────────────────────────────────────────────────────────
 
   it("sets X-Cache: MISS on first request", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
-
-    const res = await request(app).get("/stellar-toml/example.com");
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
+    const res = await request(app).get(`/stellar-toml/${domain}`);
     expect(res.headers["x-cache"]).toBe("MISS");
   });
 
   it("sets X-Cache: HIT on the second request for the same domain", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
+    safeFetchToml.mockResolvedValueOnce(okBody());
+    const domain = freshDomain();
 
-    await request(app).get("/stellar-toml/example.com");
-    const res = await request(app).get("/stellar-toml/example.com");
+    await request(app).get(`/stellar-toml/${domain}`);
+    const res = await request(app).get(`/stellar-toml/${domain}`);
 
     expect(res.headers["x-cache"]).toBe("HIT");
-    // axios.get should only have been called once — second served from cache
-    expect(axios.get).toHaveBeenCalledTimes(1);
+    // safeFetchToml must only have been called once — second served from cache.
+    expect(safeFetchToml).toHaveBeenCalledTimes(1);
   });
 
   it("?fresh=true bypasses the cache and returns X-Cache: MISS", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
+    safeFetchToml.mockResolvedValue(okBody());
+    const domain = freshDomain();
 
-    // Prime the cache
-    await request(app).get("/stellar-toml/example.com");
-    expect(axios.get).toHaveBeenCalledTimes(1);
+    // Prime the cache.
+    await request(app).get(`/stellar-toml/${domain}`);
+    expect(safeFetchToml).toHaveBeenCalledTimes(1);
 
-    // Fresh request must bypass cache
-    const res = await request(app).get("/stellar-toml/example.com?fresh=true");
+    // Fresh request bypasses cache.
+    const res = await request(app).get(`/stellar-toml/${domain}?fresh=true`);
     expect(res.headers["x-cache"]).toBe("MISS");
-    expect(axios.get).toHaveBeenCalledTimes(2);
+    expect(safeFetchToml).toHaveBeenCalledTimes(2);
   });
 
   it("X-Cache header is always present (both HIT and MISS)", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
+    safeFetchToml.mockResolvedValue(okBody());
+    const domain = freshDomain();
 
-    const res1 = await request(app).get("/stellar-toml/example.com");
-    const res2 = await request(app).get("/stellar-toml/example.com");
+    const res1 = await request(app).get(`/stellar-toml/${domain}`);
+    const res2 = await request(app).get(`/stellar-toml/${domain}`);
 
     expect(res1.headers).toHaveProperty("x-cache");
     expect(res2.headers).toHaveProperty("x-cache");
   });
 
   it("different domains are cached independently", async () => {
-    jest.spyOn(axios, "get").mockResolvedValue({ data: SAMPLE_TOML });
+    safeFetchToml.mockResolvedValue(okBody());
+    const domainA = freshDomain();
+    const domainB = freshDomain();
 
-    await request(app).get("/stellar-toml/domain-a.com");
-    const resB = await request(app).get("/stellar-toml/domain-b.com");
+    await request(app).get(`/stellar-toml/${domainA}`);
+    const resB = await request(app).get(`/stellar-toml/${domainB}`);
 
-    // Both should be MISS because they are different keys
+    // Both should be MISS because they are different cache keys.
     expect(resB.headers["x-cache"]).toBe("MISS");
-    expect(axios.get).toHaveBeenCalledTimes(2);
+    expect(safeFetchToml).toHaveBeenCalledTimes(2);
   });
 });

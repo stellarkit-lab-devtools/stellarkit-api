@@ -90,7 +90,7 @@ describe("Endpoint rate limiting", () => {
       },
     ]);
     expect(firstResponse.body.meta).toEqual({
-      count: 1,
+      total: 1,
       limit: 1,
       order: "asc",
       nextCursor: "holder-token",

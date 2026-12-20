@@ -1139,4 +1139,290 @@ router.get("/reserve-calculator", declareParams(["subentries","trustlines","offe
     return success(res, { baseReserveXLM: formatStroopsToXlm(reserveCache.value), subentries, sponsoring: counts.sponsoring, sponsored: counts.sponsored, minimumBalanceXLM: formatStroopsToXlm(minimum), minimumBalanceStroops: minimum.toString() });
   } catch (err) { next(err); }
 });
+/**
+ * POST /utils/simulate-transaction
+ * Dry-runs a signed or unsigned transaction XDR against live Horizon state
+ * without ever submitting it.  Developers use this to catch bad sequence
+ * numbers, expired time bounds, low fees and per-operation problems before
+ * they waste a submission attempt.
+ *
+ * Body: { xdr: string }   — base64-encoded transaction envelope, up to 100 operations.
+ *
+ * Returns: { valid: boolean, errors: string[], warnings: string[], checks: object }
+ *
+ * Checks performed:
+ *   TRANSACTION LEVEL
+ *     source_account_exists — the source account must exist on-chain
+ *     bad_sequence          — seq must equal account.sequence + 1
+ *     insufficient_fee      — fee < baseFee × opCount  → error
+ *                             fee > 100 × baseFee × opCount → warning (high_fee)
+ *     time_bounds           — expired maxTime → error
+ *                             not-yet-valid minTime → warning
+ *                             missing bounds → warning
+ *   OPERATION LEVEL (per op, by type)
+ *     payment               — destination_exists, trustline_present, trustline_authorized
+ *     create_account        — destination_must_not_exist, starting_balance_sufficient
+ *     change_trust          — issuer_exists
+ *     other types           — unchecked_operation warning
+ */
+router.post("/simulate-transaction", validateBody(schemas.simulateTransaction), async (req, res, next) => {
+  try {
+    const { xdr: envelopeXdr } = req.body || {};
+
+    if (typeof envelopeXdr !== "string" || envelopeXdr.trim() === "") {
+      const err = new Error("Field 'xdr' is required and must be a base64-encoded transaction envelope.");
+      err.statusCode = 400;
+      err.isValidation = true;
+      throw err;
+    }
+
+    const input = envelopeXdr.trim();
+    if (!BASE64_PATTERN.test(input) || input.length % 4 !== 0) {
+      return res.status(400).json({
+        success: false,
+        error: { type: "InvalidXDR", message: "Field 'xdr' is not valid base64." },
+      });
+    }
+
+    const networkPassphrase = process.env.STELLAR_NETWORK === "mainnet"
+      ? Networks.PUBLIC
+      : Networks.TESTNET;
+
+    let tx;
+    try {
+      const envelope = TransactionBuilder.fromXDR(input, networkPassphrase);
+      // Unwrap fee-bump to the inner transaction for all checks.
+      tx = envelope instanceof FeeBumpTransaction ? envelope.innerTransaction : envelope;
+    } catch (e) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "InvalidXDR",
+          message: `Field 'xdr' could not be decoded as a Stellar transaction: ${e.message}`,
+        },
+      });
+    }
+
+    const MAX_OPS = 100;
+    if (tx.operations.length > MAX_OPS) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "InvalidXDR",
+          message: `Transaction has ${tx.operations.length} operations; maximum is ${MAX_OPS}.`,
+        },
+      });
+    }
+
+    const errors = [];
+    const warnings = [];
+    const checks = {};
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+    function isNotFound(err) {
+      return (err && err.response && err.response.status === 404) ||
+             (err && err.name === "NotFoundError");
+    }
+
+    async function tryLoadAccount(id) {
+      try {
+        return { account: await server.loadAccount(id), err: null };
+      } catch (e) {
+        if (isNotFound(e)) return { account: null, err: "not_found" };
+        throw e;
+      }
+    }
+
+    // ── 1. Source account ─────────────────────────────────────────────────────
+    const sourceId = tx.source;
+    const { account: sourceAccount, err: sourceErr } = await tryLoadAccount(sourceId);
+
+    checks.source_account_exists = { result: !sourceErr, accountId: sourceId };
+    if (sourceErr) {
+      errors.push(`source_account_exists: Account ${sourceId} does not exist.`);
+    }
+
+    // ── 2. Sequence number ────────────────────────────────────────────────────
+    if (sourceAccount) {
+      const currentSeq = BigInt(sourceAccount.sequence);
+      const txSeq = BigInt(tx.sequence);
+      const expected = currentSeq + 1n;
+      const seqOk = txSeq === expected;
+      checks.bad_sequence = {
+        result: seqOk,
+        txSequence: tx.sequence,
+        accountSequence: sourceAccount.sequence,
+        expected: expected.toString(),
+      };
+      if (!seqOk) {
+        errors.push(
+          `bad_sequence: Transaction sequence ${tx.sequence} does not equal account sequence + 1 (expected ${expected}).`
+        );
+      }
+    }
+
+    // ── 3. Fee ────────────────────────────────────────────────────────────────
+    let baseFeeStroops = 100; // protocol minimum
+    try {
+      const feeStats = await server.feeStats();
+      baseFeeStroops = parseInt(feeStats.last_ledger_base_fee, 10) || 100;
+    } catch (_) {
+      // non-fatal: fall back to protocol minimum
+    }
+    const opCount = tx.operations.length || 1;
+    const txFee = parseInt(tx.fee, 10) || 0;
+    const minFee = baseFeeStroops * opCount;
+    const highFeeThreshold = baseFeeStroops * opCount * 100;
+    const feeOk = txFee >= minFee;
+    checks.insufficient_fee = {
+      result: feeOk,
+      txFee,
+      minRequired: minFee,
+      baseFeePerOp: baseFeeStroops,
+      operationCount: opCount,
+    };
+    if (!feeOk) {
+      errors.push(
+        `insufficient_fee: Fee ${txFee} stroops is less than minimum ${minFee} stroops (${baseFeeStroops} × ${opCount} ops).`
+      );
+    } else if (txFee > highFeeThreshold) {
+      warnings.push(
+        `high_fee: Fee ${txFee} stroops is more than 100× the minimum ${minFee} stroops — this is unusually high.`
+      );
+    }
+
+    // ── 4. Time bounds ────────────────────────────────────────────────────────
+    const now = Math.floor(Date.now() / 1000);
+    const tb = tx.timeBounds || null;
+    if (!tb) {
+      checks.time_bounds = { result: "missing" };
+      warnings.push("time_bounds: No time bounds set — the transaction never expires.");
+    } else {
+      const maxTime = tb.maxTime ? Number(tb.maxTime) : 0;
+      const minTime = tb.minTime ? Number(tb.minTime) : 0;
+      let timeBoundsOk = true;
+
+      if (maxTime > 0 && now > maxTime) {
+        timeBoundsOk = false;
+        errors.push(
+          `time_bounds: Transaction expired at ${new Date(maxTime * 1000).toISOString()} (now ${new Date(now * 1000).toISOString()}).`
+        );
+      }
+      if (minTime > 0 && now < minTime) {
+        warnings.push(
+          `time_bounds: Transaction not yet valid — becomes valid at ${new Date(minTime * 1000).toISOString()}.`
+        );
+      }
+      checks.time_bounds = {
+        result: timeBoundsOk ? "ok" : "expired",
+        minTime: minTime || null,
+        maxTime: maxTime || null,
+        nowUnix: now,
+      };
+    }
+
+    // ── 5. Per-operation checks ───────────────────────────────────────────────
+    const opChecks = [];
+
+    // Cache account lookups within this request to avoid redundant Horizon calls.
+    const acctCache = new Map();
+    async function cachedLoadAccount(id) {
+      if (acctCache.has(id)) return acctCache.get(id);
+      const result = await tryLoadAccount(id);
+      acctCache.set(id, result);
+      return result;
+    }
+
+    for (let i = 0; i < tx.operations.length; i++) {
+      const op = tx.operations[i];
+      const opResult = { index: i, type: toSnakeCaseType(op.type), errors: [], warnings: [] };
+
+      if (op.type === "payment") {
+        const destId = op.destination;
+        const { account: destAcct } = await cachedLoadAccount(destId);
+        opResult.destination = destId;
+        if (!destAcct) {
+          opResult.errors.push(`destination_exists: Destination ${destId} does not exist.`);
+        } else {
+          // Check trustline for non-native assets.
+          const isNativePayment = op.asset && op.asset.isNative ? op.asset.isNative() : (op.asset && op.asset.type === "native");
+          if (!isNativePayment && op.asset) {
+            const assetCode = op.asset.getCode ? op.asset.getCode() : op.asset.code;
+            const assetIssuer = op.asset.getIssuer ? op.asset.getIssuer() : op.asset.issuer;
+            const line = (destAcct.balances || []).find(
+              (b) => b.asset_code === assetCode && b.asset_issuer === assetIssuer
+            );
+            if (!line) {
+              opResult.errors.push(`trustline_present: Destination has no trustline for ${assetCode}:${assetIssuer}.`);
+            } else if (line.is_authorized === false) {
+              opResult.errors.push(`trustline_authorized: Destination trustline for ${assetCode} is not authorized.`);
+            }
+          }
+        }
+
+      } else if (op.type === "createAccount") {
+        const destId = op.destination;
+        const { account: destAcct } = await cachedLoadAccount(destId);
+        opResult.destination = destId;
+        if (destAcct) {
+          opResult.errors.push(`destination_must_not_exist: Account ${destId} already exists; create_account would fail.`);
+        }
+        // Check the source has enough to fund.
+        if (sourceAccount) {
+          const startingBalance = parseFloat(op.startingBalance || "0");
+          const sourceNative = (sourceAccount.balances || []).find((b) => b.asset_type === "native");
+          const rawBalance = parseFloat(sourceNative ? sourceNative.balance : "0");
+          const subentries = Number(sourceAccount.subentry_count || 0);
+          const minReserve = (2 + subentries) * 0.5;
+          const available = rawBalance - minReserve - parseFloat(sourceNative ? sourceNative.selling_liabilities || "0" : "0");
+          if (startingBalance > available) {
+            opResult.errors.push(
+              `starting_balance_sufficient: Starting balance ${startingBalance.toFixed(7)} XLM exceeds available source balance ${Math.max(available, 0).toFixed(7)} XLM.`
+            );
+          }
+        }
+
+      } else if (op.type === "changeTrust") {
+        // Verify the issuer exists (unless it's a pool share trustline).
+        if (op.line && op.line.assetA === undefined) {
+          // Regular asset trustline
+          const issuerId = op.line.getIssuer ? op.line.getIssuer() : (op.line.issuer || null);
+          if (issuerId) {
+            const { account: issuerAcct } = await cachedLoadAccount(issuerId);
+            opResult.issuer = issuerId;
+            if (!issuerAcct) {
+              opResult.errors.push(`issuer_exists: Asset issuer ${issuerId} does not exist.`);
+            }
+          }
+        }
+
+      } else {
+        // All other operation types are not specifically checked.
+        opResult.warnings.push(
+          `unchecked_operation: Operation type '${toSnakeCaseType(op.type)}' has no specific checks.`
+        );
+      }
+
+      opChecks.push(opResult);
+    }
+
+    checks.operations = opChecks;
+
+    // Collect per-operation errors and warnings into the top-level arrays.
+    for (const op of opChecks) {
+      errors.push(...op.errors);
+      warnings.push(...op.warnings);
+    }
+
+    return success(res, {
+      valid: errors.length === 0,
+      errors,
+      warnings,
+      checks,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 module.exports = router;

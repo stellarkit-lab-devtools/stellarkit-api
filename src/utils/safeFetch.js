@@ -131,7 +131,7 @@ function resolveDns(hostname, lookup) {
   });
 }
 
-function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request }) {
+function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request, headers = {} }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -155,6 +155,7 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
           Host: port && port !== 443 ? `${hostname}:${port}` : hostname,
           "User-Agent": "StellarKit-API/1.0",
           Accept: "text/plain,*/*",
+          ...headers,
         },
       },
       (res) => {
@@ -190,9 +191,18 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
 /**
  * Fetch a stellar.toml over HTTPS with SSRF protections.
  *
+ * Default mode returns the raw TOML body string. With `options.withMeta`
+ * the resolved value is `{ status, body, etag, lastModified }` and response
+ * headers are exposed so callers can implement conditional revalidation
+ * (ETag / Last-Modified validators). A 304 response is surfaced as
+ * `{ status: 304, body: "", ... }` instead of an error when validators were
+ * sent; callers decide how to refresh their cache TTL.
+ *
  * @param {string} homeDomain - Issuer home domain (no scheme or path).
- * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs.
- * @returns {Promise<string>} Raw TOML text.
+ * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs,
+ *   withMeta (boolean), headers (extra request headers, e.g. If-None-Match).
+ * @returns {Promise<string|{status:number,body:string,etag:string|null,lastModified:string|null}>}
+ *   Raw TOML text, or a metadata object when withMeta is true.
  * @throws {SafeFetchError} Generic error for every failure mode.
  */
 async function safeFetchToml(
@@ -203,6 +213,8 @@ async function safeFetchToml(
     timeoutMs = DEFAULT_TIMEOUT_MS,
     maxBodyBytes = MAX_BODY_BYTES,
     maxRedirects = MAX_REDIRECTS,
+    withMeta = false,
+    headers = {},
   } = {},
 ) {
   let hostname = normaliseDomain(homeDomain);
@@ -224,12 +236,21 @@ async function safeFetchToml(
 
     let response;
     try {
-      response = await requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request });
+      response = await requestOnce({
+        hostname,
+        ip,
+        path,
+        port,
+        timeoutMs,
+        maxBodyBytes,
+        request,
+        headers,
+      });
     } catch (_) {
       fail();
     }
 
-    if (response.status >= 300 && response.status < 400 && response.headers.location) {
+    if (response.status >= 300 && response.status < 400 && response.status !== 304 && response.headers.location) {
       if (hop === maxRedirects) fail();
       let next;
       try {
@@ -246,7 +267,23 @@ async function safeFetchToml(
       continue;
     }
 
+    // 304 Not Modified is a successful conditional revalidation, not a failure.
+    if (response.status === 304) {
+      return withMeta
+        ? { status: 304, body: "", etag: null, lastModified: null }
+        : "";
+    }
+
     if (response.status < 200 || response.status >= 300) fail();
+
+    if (withMeta) {
+      return {
+        status: response.status,
+        body: response.body,
+        etag: response.headers.etag || null,
+        lastModified: response.headers["last-modified"] || null,
+      };
+    }
     return response.body;
   }
 
