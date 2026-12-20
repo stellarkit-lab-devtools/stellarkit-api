@@ -1,8 +1,62 @@
 const { WebSocketServer } = require("ws");
 const logger = require("./utils/logger");
 const { streamingServer: stellarServer } = require("./config/stellar");
+const { NETWORK } = require("./config/stellar");
 const { formatLedgerSequence } = require("./utils/formatLedgerSequence");
 const { createMultiplexer } = require("./services/multiplexStream");
+
+/**
+ * Parse the ALLOWED_ORIGINS env var into a normalised set of origins.
+ * Returns null when the variable is unset or blank (open mode).
+ *
+ * Normalisation:
+ *   - Lowercase
+ *   - Trailing slash stripped
+ *
+ * @returns {Set<string>|null}
+ */
+function parseAllowedOrigins() {
+  const raw = process.env.ALLOWED_ORIGINS;
+  if (!raw || !raw.trim()) return null;
+  const origins = raw
+    .split(",")
+    .map((o) => o.trim().toLowerCase().replace(/\/+$/, ""))
+    .filter(Boolean);
+  return origins.length > 0 ? new Set(origins) : null;
+}
+
+/**
+ * Check whether a WebSocket upgrade request's Origin header is allowed.
+ *
+ * Rules:
+ *   - If the allowed list is null (not configured): always allowed.
+ *     Emit a one-time warning on mainnet so operators know they are open.
+ *   - Missing Origin header (non-browser clients): always allowed.
+ *   - Origin present but not in the list: rejected with HTTP 403.
+ *
+ * @param {import("http").IncomingMessage} request
+ * @param {Set<string>|null} allowedOrigins
+ * @returns {boolean} true when the request should proceed
+ */
+let _mainnetWarnEmitted = false;
+function isOriginAllowed(request, allowedOrigins) {
+  if (allowedOrigins === null) {
+    if (NETWORK === "mainnet" && !_mainnetWarnEmitted) {
+      _mainnetWarnEmitted = true;
+      logger.warn(
+        "WebSocket CORS: ALLOWED_ORIGINS is not configured on mainnet. " +
+        "Any website can open a WebSocket to this API on behalf of a user's browser."
+      );
+    }
+    return true;
+  }
+
+  const originHeader = request.headers.origin;
+  if (!originHeader) return true; // non-browser clients (curl, CLI, server-side)
+
+  const normalised = originHeader.trim().toLowerCase().replace(/\/+$/, "");
+  return allowedOrigins.has(normalised);
+}
 
 /** Ledger paging tokens are numeric; "now" starts from the live edge. */
 const LEDGER_CURSOR_PATTERN = /^(now|\d+)$/;
@@ -26,7 +80,32 @@ function setupWebSocket(server) {
     multiplexWss.close(() => close(callback));
   };
 
+  // Parse once at setup time so it reflects the env at startup, same as the
+  // HTTP CORS middleware in src/index.js.
+  const allowedOrigins = parseAllowedOrigins();
+
   server.on("upgrade", (request, socket, head) => {
+    // ── WebSocket CORS origin check ──────────────────────────────────────────
+    // Browsers do NOT enforce CORS on WebSocket upgrades. We must check the
+    // Origin header ourselves before completing the handshake.
+    if (!isOriginAllowed(request, allowedOrigins)) {
+      logger.warn(
+        { origin: request.headers.origin },
+        "WebSocket upgrade rejected: origin not in ALLOWED_ORIGINS"
+      );
+      // Reject before the handshake completes. Writing an HTTP 403 and
+      // destroying the socket is the correct way to abort an upgrade.
+      socket.write(
+        "HTTP/1.1 403 Forbidden\r\n" +
+        "Content-Type: text/plain\r\n" +
+        "Connection: close\r\n" +
+        "\r\n" +
+        "Forbidden: Origin not allowed"
+      );
+      socket.destroy();
+      return;
+    }
+
     // Handle path-based routing specifically for /stream/ledgers
     const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
     if (url.pathname === "/stream/ledgers" || url.pathname === "/stream") {
@@ -161,4 +240,4 @@ function setupWebSocket(server) {
   return wss;
 }
 
-module.exports = { setupWebSocket };
+module.exports = { setupWebSocket, parseAllowedOrigins, isOriginAllowed };

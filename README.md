@@ -432,8 +432,113 @@ Visit `http://localhost:3000` after startup.
 | `CACHE_TTL_CONTRACT_STORAGE_MS` | `15000`               | Cache time-to-live in milliseconds for the `/soroban/contract/:id/storage` endpoint.                                                                              | ⬜ No    |
 | `REQUIRE_API_KEY` | `false`                            | Enables API key authentication. When true, clients must provide a valid API key via X-API-Key header.                                                             | ⬜ No    |
 | `API_KEYS`        | _(empty)_                          | Comma-separated list of valid API keys. Required when REQUIRE_API_KEY=true.                                                                                       | ⬜ No    |
+| `STREAM_TOKEN_TTL_SECONDS` | `60` | Lifetime of a single-use stream token issued by `POST /auth/stream-token`. Max 300. | No |
+| `STREAM_TOKEN_BIND_IP` | `true` | Bind stream tokens to the issuing client IP. Set to `false` to allow tokens from any IP (useful behind a proxy). | No |
+| `ALLOWED_ORIGINS` | _(empty)_ | Comma-separated list of allowed CORS origins for HTTP and WebSocket upgrades. When unset all origins are accepted; a one-time warning is emitted on mainnet. | No |
 
 > All variables are optional — the server starts with sensible defaults when none are set. Set `STELLAR_NETWORK=mainnet` explicitly before deploying to production to avoid accidentally pointing at testnet.
+
+---
+
+## Route Stability
+
+Every endpoint in StellarKit API carries one of three stability levels.
+Non-stable routes advertise their level via the `X-StellarKit-Stability` response header.
+Stable routes emit no header — the absence of the header is itself a guarantee.
+
+| Level | Meaning |
+| ----- | ------- |
+| **stable** | Shape is locked. Breaking changes require a major version bump. This is the default; no header is emitted. |
+| **beta** | Route is production-ready. Additive changes (new fields, new optional params) may still appear without notice. Removal or renaming requires a deprecation notice first. |
+| **experimental** | Route exists but its URL, shape, or semantics may change or be removed with reasonable notice. Do not build critical flows on these routes yet. |
+
+### Stable routes
+
+These routes have been in production since the initial release and their response shapes are locked.
+
+| Method | Path |
+| ------ | ---- |
+| GET | `/health`, `/health/live`, `/health/ready` |
+| GET | `/network-status` |
+| GET | `/fee-estimate` |
+| GET | `/account/:id` |
+| GET | `/account/:id/balances` |
+| GET | `/account/:id/payments` |
+| GET | `/account/:id/operations` |
+| GET | `/account/:id/offers` |
+| GET | `/account/:id/trades` |
+| GET | `/account/:id/effects` |
+| GET | `/account/:id/trustlines` |
+| GET | `/account/:id/history` |
+| GET | `/account/:id/sequence` |
+| GET | `/transactions/:id` |
+| GET | `/transactions/:id/operations` |
+| GET | `/asset/:code/:issuer` |
+| GET | `/asset/search` |
+| GET | `/dex/price/:sellAsset/:buyAsset` |
+
+### Beta routes _(X-StellarKit-Stability: beta)_
+
+Functional and production-ready. Additive changes are still expected.
+
+| Method | Path |
+| ------ | ---- |
+| GET | `/fee-estimate/surge-status` |
+| GET | `/fee-estimate/trends` |
+| POST | `/fee-estimate/batch` |
+| POST | `/accounts/multisig-info` |
+| POST | `/accounts/trust-status` |
+| GET | `/accounts/bulk-balances` |
+| GET | `/metrics` |
+| GET | `/assets-overview` |
+| GET | `/soroban/contract/:id` |
+| GET | `/soroban/contract/:id/storage` |
+| GET | `/soroban/contract/:id/functions` |
+| GET | `/soroban/contract/:id/token-info` |
+| GET | `/transaction/:hash/effects` |
+| GET | `/network/validators` |
+| GET | `/network/fee-percentiles` |
+| GET | `/network/ledger-timing` |
+| GET | `/network/soroban-stats` |
+| GET | `/cache/stats` |
+| GET | `/account/:id/counterparties` |
+| GET | `/stellar-toml/:domain` |
+| GET | `/claimable-balances/:id` |
+| GET | `/claimable-balances/:id/evaluate/:accountId` |
+| GET | `/liquidity-pools`, `/liquidity-pools/:id` |
+| GET | `/liquidity-pools/:id/trades` |
+| GET | `/liquidity-pools/:id/activity` |
+| GET | `/liquidity-pools/:id/profitability` |
+| GET | `/liquidity-pools/:id/reserve-ratio` |
+| GET | `/dex/spread/:sellAsset/:buyAsset` |
+| GET | `/dex/imbalance/:sellAsset/:buyAsset` |
+| GET | `/dex/arbitrage/:code/:issuer` |
+| GET | `/utils/friendbot/:accountId` |
+| GET | `/utils/convert` |
+| GET | `/utils/validate-account` |
+| WS  | `/stream/ledgers` |
+| GET | `/stream/transactions/:id` |
+| GET | `/stream/payments/:id` |
+| GET | `/webhooks`, `POST /webhooks`, `DELETE /webhooks/:webhookId` |
+| GET | `/asset/:code/:issuer/holders` |
+| GET | `/asset/:code/:issuer/distribution` |
+| GET | `/asset/:code/:issuer/price` |
+| GET | `/asset/:code/:issuer/verify` |
+
+### Experimental routes _(X-StellarKit-Stability: experimental)_
+
+These routes arrived in the most recent commits. Shape, URL, and semantics may still change.
+
+| Method | Path | Note |
+| ------ | ---- | ---- |
+| POST | `/auth/stream-token` | Issues a single-use browser stream token. |
+| GET | `/account/:id/recurring-payments` | Recurring payment detection; heuristics may change. |
+| GET  | `/events` | Server-sent event bus; envelope format not locked. |
+| GET  | `/endpoints` | Auto-generated endpoint manifest. |
+
+> **Adding a route to the registry** — open `src/config/stability.js`, add an entry to the
+> `REGISTRY` array with the Express-style path pattern and the appropriate level.
+> Pattern segments like `:id` match any single path segment.
 
 ---
 

@@ -1,24 +1,24 @@
-// Registered route files (alphabetical order):
-//   account.counterparties  → /account/:id/counterparties
-//   account                 → /account/:id/*
-//   accounts                → /accounts/*
-//   asset                   → /asset/*
-//   cacheStats              → /cache/*
-//   claimableBalances       → /claimable-balances/*
-//   dex                     → /dex/*
-//   feeEstimate             → /fee-estimate/*
-//   liquidityPool           → /liquidity-pools/*
-//   metrics                 → /metrics
-//   network                 → /network/*
-//   networkStatus           → /network-status
-//   soroban                 → /soroban/*
-//   stellarToml             → /stellar-toml/*
-//   stream                  → /stream/*
-//   transaction.effects     → /transaction/:hash/effects
-//   transactions            → /transactions/*
-//   utils                   → /utils/*
-//   webhooks                → /webhooks/*
-//   assetsOverview          → /assets-overview
+﻿// Registered route files (alphabetical order):
+//   account.counterparties  â†’ /account/:id/counterparties
+//   account                 â†’ /account/:id/*
+//   accounts                â†’ /accounts/*
+//   asset                   â†’ /asset/*
+//   cacheStats              â†’ /cache/*
+//   claimableBalances       â†’ /claimable-balances/*
+//   dex                     â†’ /dex/*
+//   feeEstimate             â†’ /fee-estimate/*
+//   liquidityPool           â†’ /liquidity-pools/*
+//   metrics                 â†’ /metrics
+//   network                 â†’ /network/*
+//   networkStatus           â†’ /network-status
+//   soroban                 â†’ /soroban/*
+//   stellarToml             â†’ /stellar-toml/*
+//   stream                  â†’ /stream/*
+//   transaction.effects     â†’ /transaction/:hash/effects
+//   transactions            â†’ /transactions/*
+//   utils                   â†’ /utils/*
+//   webhooks                â†’ /webhooks/*
+//   assetsOverview          â†’ /assets-overview
 
 require("dotenv").config();
 const express = require("express");
@@ -49,6 +49,7 @@ const restrictHttpMethods = require("./middleware/restrictHttpMethods");
 const contentTypeValidator = require("./middleware/contentTypeValidator");
 const bodySizeLimit = require("./middleware/bodySizeLimit");
 const errorHandler = require("./middleware/errorHandler");
+const stabilityMiddleware = require("./middleware/stability");
 const requestIdMiddleware = require("./middleware/requestId");
 const { requestContextMiddleware } = require("./utils/requestContext");
 const requestLogger = require("./middleware/requestLogger");
@@ -77,6 +78,7 @@ const { success } = require("./utils/response");
 const { getDocsUrl } = require("./utils/errorTypes");
 const liquidityPoolRouter = require("./routes/liquidityPool");
 const streamRouter = require("./routes/stream");
+const authRouter = require("./routes/auth");
 const utilsRouter = require("./routes/utils");
 const stellarTomlRouter = require("./routes/stellarToml");
 const claimableBalancesRouter = require("./routes/claimableBalances");
@@ -140,7 +142,7 @@ async function warmFeeEstimateCache({
       economy: {
         stroops: parseInt(feeStats.fee_charged.min),
         xlm: parseStellarAmount(parseInt(feeStats.fee_charged.min)),
-        description: "Minimum — may be slow during congestion",
+        description: "Minimum â€” may be slow during congestion",
       },
       standard: {
         stroops: recommended,
@@ -215,12 +217,12 @@ async function warmStartupCaches({
   });
 }
 
-// ── Security & Parsing ──────────────────────────────────────────────────────
+// â”€â”€ Security & Parsing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.use(helmet());
 app.use(require("./routes/securityTxt"));
 // Reject TRACE/CONNECT/OPTIONS/PUT/HEAD/etc. before CORS or route handlers
 app.use(restrictHttpMethods);
-// Skip compression for responses smaller than 1 KB — gzip headers alone can exceed tiny payloads
+// Skip compression for responses smaller than 1 KB â€” gzip headers alone can exceed tiny payloads
 app.use(compression({ threshold: 1024 }));
 // CORS configuration
 const allowedOriginsEnv = process.env.ALLOWED_ORIGINS;
@@ -254,7 +256,7 @@ if (allowedOriginsEnv) {
   app.use(cors());
 }
 
-// ── Server-Timing ───────────────────────────────────────────────────────────
+// â”€â”€ Server-Timing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Emits `Server-Timing: total;dur=<ms>, upstream;dur=<ms>;desc="horizon",
 // cache;desc="HIT|MISS|BYPASS"` on every response so browser dev tools can
 // chart where request time is spent. Disabled with SERVER_TIMING=false.
@@ -274,26 +276,26 @@ app.use(bodySizeLimit);
 app.use(rejectDuplicateQueryParams);
 app.use(hpp({ whitelist: ["limit", "order", "cursor", "operations"] }));
 
-// ── Metrics request counter ─────────────────────────────────────────────────
+// â”€â”€ Metrics request counter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Count ALL requests (including /metrics) before routing
 app.use((req, res, next) => {
   metricsService.incrementRequests();
   next();
 });
 
-// ── Metrics (excluded from rate limiting) ───────────────────────────────────
+// â”€â”€ Metrics (excluded from rate limiting) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Enforce admin scope before the metrics router is mounted; the global API key
 // middleware below is mounted later in the chain.
 app.use("/metrics", apiKeyMiddleware);
 app.use("/metrics", metricsRouter);
 
-// ── Rate Limiting ───────────────────────────────────────────────────────────
+// â”€â”€ Rate Limiting â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.use(rateLimiter);
 
-// ── Input Sanitization ──────────────────────────────────────────────────────
+// â”€â”€ Input Sanitization â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.use(sanitize);
 app.use(coerceQueryParams);
-// ── Per-route request counter ──────────────────────────────────────────────
+// â”€â”€ Per-route request counter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Runs after body parsing and sanitisation so req.body is available; routes
 // are matched before this middleware fires (res.on("finish")), meaning
 // req.route is populated and we track the pattern, not the raw URL.
@@ -304,7 +306,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// ── Health Check ────────────────────────────────────────────────────────────
+// â”€â”€ Health Check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get("/health", async (req, res) => {
   const network = process.env.STELLAR_NETWORK || NETWORK || "testnet";
   const horizon = await getHorizonHealth({ server, network });
@@ -335,12 +337,12 @@ app.get("/health", async (req, res) => {
   });
 });
 
-// ── Liveness probe — no upstream calls, always 200 while the process runs ──
+// â”€â”€ Liveness probe â€” no upstream calls, always 200 while the process runs â”€â”€
 app.get("/health/live", (_req, res) => {
   res.status(200).json({ status: "alive" });
 });
 
-// ── Readiness probe — 200 only when config is loaded and Horizon probe is fresh
+// â”€â”€ Readiness probe â€” 200 only when config is loaded and Horizon probe is fresh
 app.get("/health/ready", (_req, res) => {
   const status = readinessProbe.getStatus();
   if (status === "ready") {
@@ -349,7 +351,7 @@ app.get("/health/ready", (_req, res) => {
   return res.status(503).json({ status });
 });
 
-// ── API Key Authentication ─────────────────────────────────────────────────────
+// â”€â”€ API Key Authentication â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.use(apiKeyMiddleware);
 
 app.get("/usage", async (req, res, next) => {
@@ -361,13 +363,13 @@ app.get("/usage", async (req, res, next) => {
   }
 });
 
-// ── Disabled Routes ──────────────────────────────────────────────────────────
+// â”€â”€ Disabled Routes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Mount before route handlers so disabled routes never make upstream calls.
 const disabledRoutesEnv = process.env.DISABLED_ROUTES || "";
 const disabledRoutesMiddleware = buildDisabledRoutesMiddleware(disabledRoutesEnv);
 app.use(disabledRoutesMiddleware);
 
-// ── API Routes ───────────────────────────────────────────────────────────────
+// â”€â”€ API Routes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.use("/network-status", networkStatusRouter);
 app.use("/network", networkStatusRouter);
 app.use("/fee-estimate", feeEstimateRouter);
@@ -451,6 +453,7 @@ app.use("/dex", etagMiddleware, dexRouter);
 app.use("/liquidity-pools", etagMiddleware, liquidityPoolRouter);
 app.use("/assets-overview", etagMiddleware, assetsOverviewRouter);
 app.use("/stream", streamRouter);
+app.use("/auth", authRouter);
 app.use("/utils", utilsRouter);
 app.use("/stellar-toml", stellarTomlRouter);
 app.use("/claimable-balances", etagMiddleware, claimableBalancesRouter);
@@ -462,7 +465,12 @@ app.use("/network", etagMiddleware, networkRouter);
 const transactionEffectsRouter = require("./routes/transaction.effects");
 app.use("/transaction", etagMiddleware, transactionEffectsRouter);
 
-// ── Root
+// ── Stability header ─────────────────────────────────────────────────────────
+// Adds X-StellarKit-Stability: beta|experimental on non-stable routes.
+// Mounted before the error handler so it fires on every response.
+app.use(stabilityMiddleware);
+
+// ── Root ─────────────────────────────────────────────────────────────────────
 app.get("/", (req, res) => {
   res.json({
     success: true,
@@ -473,353 +481,102 @@ app.get("/", (req, res) => {
       version: require("../package.json").version,
       network: process.env.STELLAR_NETWORK || "testnet",
       endpoints: [
-        { method: "GET", path: "/health", description: "Service health check" },
-        { method: "GET", path: "/health/live", description: "Liveness probe (always 200, no upstream calls)" },
-        { method: "GET", path: "/health/ready", description: "Readiness probe (200 when Horizon probe is fresh)" },
-        { method: "GET", path: "/network-status", description: "Latest ledger, fees, and protocol info" },
-        { method: "GET", path: "/fee-estimate", description: "Fee tiers for transaction submission" },
-        { method: "GET", path: "/fee-estimate?operations=N", description: "Fee estimate for N operations" },
-        { method: "GET", path: "/fee-estimate/surge-status", description: "Identify fee surge periods and get actionable recommendations" },
-        { method: "GET", path: "/fee-estimate/trends", description: "Analyze fee trends across last 50 ledgers with statistical summary" },
-        { method: "POST", path: "/fee-estimate/batch", description: "Batch fee estimates for up to 10 transaction types in a single call" },
-        { method: "GET", path: "/account/:id", description: "Account details, balances, signers" },
-        { method: "GET", path: "/account/:id/reserve-breakdown", description: "Per-type breakdown of the minimum XLM reserve requirement" },
-        { method: "GET", path: "/account/:id/age", description: "Account age and longevity metrics" },
-        { method: "GET", path: "/account/:id/balances", description: "XLM and asset balances for an account" },
-        { method: "GET", path: "/account/:id/history", description: "Unified activity feed combining account operations and effects" },
-        { method: "GET", path: "/account/:id/sequence", description: "Current sequence number for an account" },
-        { method: "GET", path: "/account/:id/changes", description: "Long-poll change feed from a cursor (?cursor=, ?wait=)" },
-        { method: "GET", path: "/account/:id/freeze-status/:assetCode/:assetIssuer", description: "Check if an asset is frozen on an account" },
-        { method: "GET", path: "/account/:id/can-receive/:assetCode/:assetIssuer", description: "Check if an account can receive a specific asset" },
-        { method: "POST", path: "/account/:id/multisig-plan", description: "Plan multisig transactions by calculating signer combinations for each threshold" },
-        { method: "POST", path: "/accounts/multisig-info", description: "Batch multisig configuration lookup for multiple accounts" },
-        { method: "GET", path: "/account/:id/pool-positions", description: "Calculate liquidity pool positions and share values" },
-        { method: "GET", path: "/account/:id/liquidity-contribution", description: "Aggregate liquidity pool contributions by pool and asset" },
-        { method: "GET", path: "/account/:id/token-holdings", description: "Non-native asset balances with resolved TOML metadata" },
-        { method: "GET", path: "/account/:id/pending-effects", description: "Submitted operations that have not yet produced confirmed effects" },
-        { method: "GET", path: "/account/:id/historical-balances", description: "Balance snapshots over time reconstructed from payment and trade history" },
-        { method: "GET", path: "/account/:id/transactions/search", description: "Search account transactions by memo content" },
-        { method: "GET", path: "/account/:id/volume", description: "Total transaction volume by asset over a time period" },
-        { method: "GET", path: "/transactions/:id", description: "Transaction history for an account" },
-        { method: "GET", path: "/transactions/:id/operations", description: "Operation history for an account" },
-        { method: "GET", path: "/claimable-balances/:id/evaluate/:accountId", description: "Evaluate claimability of a balance for a specific account" },
-        { method: "GET", path: "/asset/:code/:issuer", description: "Asset metadata and statistics" },
-        { method: "GET", path: "/asset/:code/:issuer/holders", description: "Paginated accounts holding an asset" },
-        { method: "GET", path: "/asset/:code/:issuer/verify", description: "Verify asset issuer via account flags, home_domain, and stellar.toml" },
-        { method: "GET", path: "/asset/search?code=:code", description: "Search assets by code across all issuers" },
-        { method: "GET", path: "/dex/arbitrage/:code/:issuer", description: "Find profitable circular arbitrage paths for an asset" },
-        { method: "GET", path: "/dex/spread/:sellAsset/:buyAsset", description: "Calculate bid-ask spread for a DEX trading pair" },
-        { method: "GET", path: "/dex/imbalance/:sellAsset/:buyAsset", description: "Detect buy/sell pressure imbalance on a trading pair" },
-        { method: "GET", path: "/account/:id/counterparties", description: "Analyze frequent payment counterparties for an account" },
-        { method: "GET", path: "/network/ledger-timing", description: "Analyze network ledger close time consistency" },
-        { method: "GET", path: "/liquidity-pools/:id/profitability", description: "Estimate annualized fee income for a liquidity pool" },
+        { method: "GET",  path: "/health",                        description: "Service health check" },
+        { method: "GET",  path: "/health/live",                   description: "Liveness probe" },
+        { method: "GET",  path: "/health/ready",                  description: "Readiness probe" },
+        { method: "GET",  path: "/network-status",                description: "Latest ledger, fees, and protocol info" },
+        { method: "GET",  path: "/fee-estimate",                  description: "Fee tiers for transaction submission" },
+        { method: "GET",  path: "/fee-estimate?operations=N",     description: "Fee estimate for N operations" },
+        { method: "GET",  path: "/fee-estimate/surge-status",     description: "Identify fee surge periods" },
+        { method: "GET",  path: "/fee-estimate/trends",           description: "Fee trends across last 50 ledgers" },
+        { method: "POST", path: "/fee-estimate/batch",            description: "Batch fee estimates" },
+        { method: "GET",  path: "/account/:id",                   description: "Account details, balances, signers" },
+        { method: "GET",  path: "/account/:id/balances",          description: "XLM and asset balances" },
+        { method: "GET",  path: "/account/:id/payments",          description: "Payment history" },
+        { method: "GET",  path: "/account/:id/operations",        description: "Operation history" },
+        { method: "GET",  path: "/account/:id/offers",            description: "Open DEX offers" },
+        { method: "GET",  path: "/account/:id/trades",            description: "Trade history" },
+        { method: "GET",  path: "/account/:id/effects",           description: "Effects history" },
+        { method: "GET",  path: "/account/:id/trustlines",        description: "Trustlines with TOML metadata" },
+        { method: "GET",  path: "/account/:id/trustline-history", description: "Trustline lifecycle events" },
+        { method: "GET",  path: "/account/:id/claimable-balances",description: "Claimable balances" },
+        { method: "GET",  path: "/account/:id/history",           description: "Unified activity feed" },
+        { method: "GET",  path: "/account/:id/sequence",          description: "Current sequence number" },
+        { method: "GET",  path: "/account/:id/age",               description: "Account age metrics" },
+        { method: "GET",  path: "/account/:id/changes",           description: "Long-poll change feed" },
+        { method: "GET",  path: "/account/:id/reserve-breakdown", description: "Minimum reserve breakdown" },
+        { method: "GET",  path: "/account/:id/freeze-status/:assetCode/:assetIssuer", description: "Asset freeze status" },
+        { method: "GET",  path: "/account/:id/can-receive/:assetCode/:assetIssuer",   description: "Can-receive check" },
+        { method: "POST", path: "/account/:id/multisig-plan",     description: "Plan multisig combinations" },
+        { method: "POST", path: "/accounts/multisig-info",        description: "Batch multisig lookup" },
+        { method: "GET",  path: "/transactions/:id",              description: "Transaction history" },
+        { method: "GET",  path: "/transactions/:id/operations",   description: "Transaction operations" },
+        { method: "GET",  path: "/asset/:code/:issuer",           description: "Asset metadata" },
+        { method: "GET",  path: "/asset/:code/:issuer/holders",   description: "Asset holders" },
+        { method: "GET",  path: "/asset/:code/:issuer/verify",    description: "Verify asset issuer" },
+        { method: "GET",  path: "/asset/search?code=:code",       description: "Search assets by code" },
+        { method: "GET",  path: "/dex/price/:sellAsset/:buyAsset",        description: "DEX exchange rate" },
+        { method: "GET",  path: "/dex/spread/:sellAsset/:buyAsset",       description: "DEX bid-ask spread" },
+        { method: "GET",  path: "/dex/imbalance/:sellAsset/:buyAsset",    description: "DEX buy/sell imbalance" },
+        { method: "GET",  path: "/dex/arbitrage/:code/:issuer",           description: "Circular arbitrage paths" },
+        { method: "GET",  path: "/liquidity-pools",                       description: "List liquidity pools" },
+        { method: "GET",  path: "/liquidity-pools/:id",                   description: "Pool details" },
+        { method: "GET",  path: "/liquidity-pools/:id/trades",            description: "Pool trade history" },
+        { method: "GET",  path: "/liquidity-pools/:id/activity",          description: "Pool deposit/withdrawal events" },
+        { method: "GET",  path: "/liquidity-pools/:id/profitability",     description: "Pool fee income estimate" },
+        { method: "GET",  path: "/liquidity-pools/:id/reserve-ratio",     description: "Pool reserve ratio" },
+        { method: "GET",  path: "/claimable-balances/:id/evaluate/:accountId", description: "Evaluate claimability" },
+        { method: "GET",  path: "/soroban/contract/:id",                  description: "Soroban contract details" },
+        { method: "GET",  path: "/soroban/contract/:id/storage",          description: "Contract storage" },
+        { method: "GET",  path: "/soroban/contract/:id/functions",        description: "Contract function signatures" },
+        { method: "GET",  path: "/soroban/contract/:id/token-info",       description: "Token name/symbol/decimals" },
+        { method: "GET",  path: "/network/validators",                    description: "Network validators" },
+        { method: "GET",  path: "/network/fee-percentiles",               description: "Fee percentile distribution" },
+        { method: "GET",  path: "/network/ledger-timing",                 description: "Ledger close time analysis" },
+        { method: "GET",  path: "/network/soroban-stats",                 description: "Soroban operation share" },
+        { method: "GET",  path: "/transaction/:hash/effects",             description: "Transaction effects" },
+        { method: "GET",  path: "/assets-overview",                       description: "Asset ecosystem summary" },
+        { method: "GET",  path: "/utils/friendbot/:accountId",            description: "Fund testnet account" },
+        { method: "GET",  path: "/utils/convert",                         description: "XLM ↔ stroops conversion" },
+        { method: "GET",  path: "/utils/validate-account",                description: "Validate public key format" },
+        { method: "WS",   path: "/stream/ledgers",                        description: "Real-time ledger stream" },
+        { method: "GET",  path: "/stream/transactions/:id",               description: "SSE transaction stream" },
+        { method: "GET",  path: "/stream/payments/:id",                   description: "SSE payment stream" },
+        { method: "POST", path: "/auth/stream-token",                     description: "Issue single-use stream token" },
+        { method: "GET",  path: "/cache/stats",                           description: "Cache statistics" },
+        { method: "GET",  path: "/metrics",                               description: "API usage metrics" },
+        { method: "GET",  path: "/webhooks",                              description: "List webhooks" },
+        { method: "POST", path: "/webhooks",                              description: "Register webhook" },
+        { method: "DELETE", path: "/webhooks/:webhookId",                 description: "Delete webhook" },
+      ],
+    },
+  });
+});
 
-        { method: "GET", path: "/dex/price/:sellAsset/:buyAsset", description: "Calculate effective exchange rate via best DEX payment path" },
-        { method: "GET", path: "/liquidity-pools/:id/profitability", description: "Estimate annualized fee income for a liquidity pool" },
-        { method: "GET", path: "/liquidity-pools/:id/reserve-ratio", description: "Get reserve ratio and drift from equal for a liquidity pool" },
-        { method: "GET", path: "/liquidity-pools/:id/activity", description: "Deposits, withdrawals and lifecycle events (created, removed, revoked) for a liquidity pool (?type= filter)" },
-        { method: "GET", path: "/assets-overview", description: "Summary of total assets, trustlines, liquidity pools, and top 5 assets by trustline count" },
-        { method: "GET", path: "/utils/friendbot/:accountId", description: "Fund a testnet account via Friendbot (testnet only)" },
-        { method: "GET", path: "/utils/convert?xlm=:xlm", description: "Convert between XLM and stroops" },
-        { method: "GET", path: "/utils/validate-account?id=:id", description: "Validate a Stellar public key format (no Horizon call)" },
-        { method: "WS", path: "/stream/ledgers", description: "Real-time stream of live Stellar ledger updates" },
-        { method: "GET", path: "/cache/stats", description: "Cache hit rate and performance statistics" },
-        { method: "GET", path: "/soroban/contract/:id", description: "Soroban contract instance details (executable type, wasm hash)" },
-        { method: "GET", path: "/soroban/contract/:id/storage", description: "Soroban contract instance-storage entries" },
-        { method: "GET", path: "/soroban/contract/:id/functions", description: "Exported Soroban contract function signatures parsed from the contract ABI" },
-        { method: "GET", path: "/soroban/contract/:id/invoke-simulation", description: "Simulate a Soroban contract function invocation to estimate fees and resource usage without submitting to the network" },
-        { method: "GET", path: "/soroban/contract/:id/token-info", description: "Token name, symbol and decimals for a Soroban contract via read-only simulation (detects Stellar Asset Contracts)" },
-        { method: "POST", path: "/accounts/transaction-counts", description: "Batch transaction count lookup for up to 20 accounts including first and last transaction timestamps" },
-        { method: "GET", path: "/liquidity-pools/:id", description: "Live Horizon liquidity pool details" },
-        {
-          method: "GET",
-          path: "/network-status",
-          description: "Latest ledger, fees, and protocol info",
-        },
-        {
-          method: "GET",
-          path: "/fee-estimate",
-          description: "Fee tiers for transaction submission",
-        },
-        {
-          method: "GET",
-          path: "/fee-estimate?operations=N",
-          description: "Fee estimate for N operations",
-        },
-        {
-          method: "GET",
-          path: "/account/:id",
-          description: "Account details, balances, signers",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/balances",
-          description: "XLM and asset balances for an account",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/offers",
-          description:
-            "Open offers for an account (use ?offerId=N for a specific offer)",
-        },
-        {
-          method: "GET",
-          path: "/transactions/:id",
-          description: "Transaction history for an account",
-        },
-        {
-          method: "GET",
-          path: "/transactions/:id/operations",
-          description: "Operation history for an account",
-        },
-        {
-          method: "GET",
-          path: "/asset/:code/:issuer",
-          description: "Asset metadata and statistics",
-        },
-        {
-          method: "GET",
-          path: "/asset/:code/:issuer/holders",
-          description: "Paginated accounts holding an asset",
-        },
-        {
-          method: "GET",
-          path: "/asset/search?code=:code",
-          description: "Search assets by code across all issuers",
-        },
-        {
-          method: "GET",
-          path: "/utils/friendbot/:accountId",
-          description: "Fund a testnet account via Friendbot (testnet only)",
-        },
-        {
-          method: "WS",
-          path: "/stream/ledgers",
-          description: "Real-time stream of live Stellar ledger updates",
-        },
-        { method: "GET", path: "/health", description: "Service health check" },
-        { method: "GET", path: "/health/live", description: "Liveness probe (always 200)" },
-        { method: "GET", path: "/health/ready", description: "Readiness probe (200 when ready)" },
-        {
-          method: "GET",
-          path: "/network-status",
-          description: "Latest ledger, fees, and protocol info",
-        },
-        {
-          method: "GET",
-          path: "/fee-estimate",
-          description: "Fee tiers for transaction submission",
-        },
-        {
-          method: "GET",
-          path: "/fee-estimate?operations=N",
-          description: "Fee estimate for N operations",
-        },
-        {
-          method: "GET",
-          path: "/account/:id",
-          description: "Account details, balances, signers",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/trustlines",
-          description: "Trustlines with TOML asset metadata resolved",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/trustline-history",
-          description:
-            "Trustline lifecycle events (created, removed, limit changes, authorisation), filterable by ?type= and ?asset=",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/effects",
-          description: "Effects history for an account (normalized, paginated)",
-        },
+// ── 404 catch-all ─────────────────────────────────────────────────────────────
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: {
+      type: "NotFound",
+      message: `Route ${req.method} ${req.path} not found.`,
+    },
+  });
+});
 
-        {
-          method: "GET",
-          path: "/transaction/:hash/effects",
-          description:
-            "Ledger effects produced by a transaction hash (normalized)",
-        },
+// ── Global error handler ──────────────────────────────────────────────────────
+app.use(errorHandler);
 
-        {
-          method: "GET",
-          path: "/transactions/:id",
-          description: "Transaction history for an account",
-        },
-        {
-          method: "GET",
-          path: "/transactions/:id/operations",
-          description: "Operation history for an account",
-        },
-        {
-          method: "GET",
-          path: "/fee-estimate/surge-status",
-          description:
-            "Identify fee surge periods and get actionable recommendations",
-        },
+// ── Server bootstrap ──────────────────────────────────────────────────────────
+let httpServer;
+if (require.main === module) {
+  httpServer = app.listen(PORT, () => {
+    logger.info(`StellarKit API listening on port ${PORT} (${process.env.STELLAR_NETWORK || "testnet"})`);
+    warmStartupCaches().catch((err) =>
+      logger.warn({ err }, "Startup cache warm-up failed (non-fatal)")
+    );
+  });
+  setupWebSocket(httpServer);
+}
 
-        {
-          method: "GET",
-          path: "/fee-estimate/trends",
-          description:
-            "Analyze fee trends across last 50 ledgers with statistical summary",
-        },
-
-        {
-          method: "GET",
-          path: "/account/:id/age",
-          description: "Account age and longevity metrics",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/balances",
-          description: "XLM and asset balances for an account",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/sequence",
-          description: "Current sequence number for an account",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/trades",
-          description: "Trade history for an account with pagination",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/freeze-status/:assetCode/:assetIssuer",
-          description: "Check if an asset is frozen on an account",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/can-receive/:assetCode/:assetIssuer",
-          description: "Check if an account can receive a specific asset",
-        },
-        {
-          method: "POST",
-          path: "/account/:id/multisig-plan",
-          description:
-            "Plan multisig transactions by calculating signer combinations for each threshold",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/pool-positions",
-          description: "Calculate liquidity pool positions and share values",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/liquidity-contribution",
-          description: "Aggregate liquidity pool contributions by pool and asset",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/token-holdings",
-          description: "Non-native asset balances with resolved TOML metadata",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/pending-effects",
-          description: "Submitted operations that have not yet produced confirmed effects",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/historical-balances",
-          description: "Balance snapshots over time reconstructed from payment and trade history",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/transactions/search",
-          description: "Search account transactions by memo content",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/volume",
-          description: "Total transaction volume by asset over a time period",
-        },
-        {
-          method: "GET",
-          path: "/claimable-balances/:id/evaluate/:accountId",
-          description:
-            "Evaluate claimability of a balance for a specific account",
-        },
-
-        {
-          method: "GET",
-          path: "/asset/:code/:issuer",
-          description: "Asset metadata and statistics",
-        },
-        {
-          method: "GET",
-          path: "/asset/:code/:issuer/holders",
-          description: "Paginated accounts holding an asset",
-        },
-        {
-          method: "GET",
-          path: "/asset/:code/:issuer/verify",
-          description:
-            "Verify asset issuer via account flags, home_domain, and stellar.toml",
-        },
-        {
-          method: "GET",
-          path: "/asset/search?code=:code",
-          description: "Search assets by code across all issuers",
-        },
-
-        {
-          method: "GET",
-          path: "/dex/arbitrage/:code/:issuer",
-          description: "Find profitable circular arbitrage paths for an asset",
-        },
-        {
-          method: "GET",
-          path: "/dex/spread/:sellAsset/:buyAsset",
-          description: "Calculate bid-ask spread for a DEX trading pair",
-        },
-        {
-          method: "GET",
-          path: "/dex/imbalance/:sellAsset/:buyAsset",
-          description: "Detect buy/sell pressure imbalance on a trading pair",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/counterparties",
-          description: "Analyze frequent payment counterparties for an account",
-        },
-        {
-          method: "GET",
-          path: "/network/validators",
-          description: "Normalised network validator / ledger info",
-        },
-        {
-          method: "GET",
-          path: "/network/fee-percentiles",
-          description: "Fee percentile distribution (p10–p99) with accepted fee range and ledger sequence",
-        },
-        {
-          method: "GET",
-          path: "/network/ledger-timing",
-          description: "Analyze network ledger close time consistency",
-        },
-        {
-          method: "GET",
-          path: "/network/validators",
-          description: "Current validator list grouped by organisation",
-        },
-        {
-          method: "GET",
-          path: "/network/soroban-stats",
-          description:
-            "Share of the last 24h of operations that are Soroban-related, invocation count, and Soroban fee revenue (cached; ?fresh=true bypasses cache)",
-        },
-        {
-          method: "GET",
-          path: "/liquidity-pools/:id/trades",
-          description: "Trade history for a liquidity pool",
-        },
-        {
-          method: "GET",
-          path: "/liquidity-pools/:id/profitability",
-          description: "Estimate annualized fee income for a liquidity pool",
+module.exports = app;
