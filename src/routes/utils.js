@@ -26,6 +26,7 @@ const { server } = require("../config/stellar");
 const { safeFetch } = require("../utils/safeFetch");
 const { resolveToml } = require("../utils/tomlResolver");
 const { StrKey } = require("@stellar/stellar-sdk");
+const { invalidateNotFoundCache } = require("../utils/accountLoader");
 
 router.post("/muxed-address", (req, res, next) => {
   try {
@@ -150,6 +151,9 @@ router.get("/friendbot/:accountId", async (req, res, next) => {
       params: { addr: accountId },
       timeout: 10000, // 10 second timeout
     });
+
+    // Clear any negative-cache entry — the account now exists.
+    invalidateNotFoundCache(accountId);
 
     // Friendbot returns transaction details on success
     return success(res, {

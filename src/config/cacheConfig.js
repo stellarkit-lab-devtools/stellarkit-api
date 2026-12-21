@@ -244,6 +244,14 @@ const cacheTTL = {
     process.env.CACHE_TTL_BALANCE_VELOCITY_MS,
     30000
   ),
+
+  /** AccountNotFound (HTTP 404) negative cache — cached per address to avoid
+   *  repeated upstream calls for addresses that do not exist. Only definite
+   *  404 responses are cached; 429, 5xx, and timeouts are never cached. */
+  notFound: msToSeconds(
+    process.env.CACHE_TTL_NOT_FOUND_MS,
+    10000
+  ),
 };
 
 module.exports = cacheTTL;
