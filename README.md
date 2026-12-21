@@ -107,6 +107,9 @@ This project is ideal for:
 | GET | `/account/:id/counterparties` | Frequent payment counterparties | — |
 | GET | `/account/:id/transactions/search` | Search transactions by memo content | `memo`, `memo_type`, `limit`, `cursor`, `order` |
 | POST | `/account/:id/multisig-plan` | Signer combinations for each threshold | Body: `availableSigners` |
+| POST | `/account/:id/authorization-check` | Check supplied signer weight against operation thresholds | Body: `signers` (public keys), `operations` (type and optional source/options) |
+
+Authorization checks use each operation's low, medium, or high threshold. `allow_trust`, `bump_sequence`, and `set_trust_line_flags` use low; `account_merge` uses high; other supported operations use medium. `set_options` operations that change a signer, master weight, or threshold require high. Omitted operation sources default to `:id`; a different source account is rejected. Duplicate public keys count once, unknown signer keys are returned as ignored, and zero thresholds still require one matched signer with non-zero weight. Secret keys and signatures are rejected and are never logged.
 
 ### Transactions
 

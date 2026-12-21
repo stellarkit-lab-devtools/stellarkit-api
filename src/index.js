@@ -188,7 +188,7 @@ app.use(
     return [
       `[${requestId}]`,
       tokens.method(req, res),
-      tokens.url(req, res),
+      tokens.url(req, res).replace(/S[A-Z2-7]{55}/g, "[REDACTED]"),
       tokens.status(req, res),
       tokens.res(req, res, "content-length"),
       "-",
@@ -276,6 +276,7 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/account/:id/freeze-status/:assetCode/:assetIssuer", description: "Check if an asset is frozen on an account" },
         { method: "GET", path: "/account/:id/can-receive/:assetCode/:assetIssuer", description: "Check if an account can receive a specific asset" },
         { method: "POST", path: "/account/:id/multisig-plan", description: "Plan multisig transactions by calculating signer combinations for each threshold" },
+        { method: "POST", path: "/account/:id/authorization-check", description: "Check signer weight against operation thresholds without signatures" },
         { method: "GET", path: "/account/:id/pool-positions", description: "Calculate liquidity pool positions and share values" },
         { method: "GET", path: "/account/:id/transactions/search", description: "Search account transactions by memo content" },
         { method: "GET", path: "/account/:id/volume", description: "Total transaction volume by asset over a time period" },
@@ -469,6 +470,12 @@ app.get("/", (req, res) => {
           path: "/account/:id/multisig-plan",
           description:
             "Plan multisig transactions by calculating signer combinations for each threshold",
+        },
+        {
+          method: "POST",
+          path: "/account/:id/authorization-check",
+          description:
+            "Check public signer weight against the thresholds required by the described operations",
         },
         {
           method: "GET",
