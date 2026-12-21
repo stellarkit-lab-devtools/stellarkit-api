@@ -394,6 +394,12 @@ export interface OperationHistoryResponse {
 export interface FeeEstimateResponse {
   success: true
   data: {
+    baseFeeStroops: number
+    baseFeeXLM: StellarAmount
+    p50: FeeTier
+    p95: FeeTier
+    isSurge: boolean
+    lastLedgerSequence: number | null
     note: string
     operationCount: number
     perOperation: {
@@ -436,6 +442,12 @@ export interface NetworkStatusResponse {
   data: {
     network: string
     horizonUrl: string
+    horizonVersion: string | null
+    coreVersion: string | null
+    networkPassphrase: string | null
+    currentLedger: number | null
+    historyLatestLedger: number | null
+    isSynced: boolean
     latestLedger: LedgerInfo
     fees: {
       baseFeeInStroops: number
@@ -490,11 +502,19 @@ export interface AssetSearchResponse {
 export interface HealthResponse {
   success: true
   data: {
-    status: string
+    status: 'ok' | 'degraded' | 'unreachable'
     service: string
     version: string
     timestamp: ISOTimestamp
     network: string
+    uptimeSeconds?: number
+    nodeVersion?: string
+    startedAt?: ISOTimestamp
+    horizon: {
+      status: 'ok' | 'degraded' | 'unreachable'
+      responseTimeMs: number
+      network: string
+    }
   }
 }
 
@@ -716,6 +736,54 @@ export interface AccountTransactionCountResponse {
     lastTransactionAt: ISOTimestamp | null
   }
 }
+
+// ============================================================
+// ERROR GUARD & SERIALISATION
+// ============================================================
+
+/**
+ * Brand key registered on every StellarKit error via `Symbol.for('stellarkit.error')`.
+ * Using a global symbol keeps the check working across duplicate package copies,
+ * dual ESM/CJS installs and separate realms (e.g. `vm` contexts).
+ */
+export declare const STELLARKIT_ERROR_BRAND: unique symbol
+
+/** Options controlling what `StellarKitError#toJSON()` includes. */
+export interface StellarKitErrorToJSONOptions {
+  /** Include the (non-enumerable) `stack` in the serialised output. Defaults to `false`. */
+  includeStack?: boolean
+  /** Include the original `cause` in the serialised output. Defaults to `false`. */
+  includeCause?: boolean
+}
+
+/** Serialised representation produced by `StellarKitError#toJSON()`. */
+export interface StellarKitErrorJSON {
+  name: string
+  type: string
+  message: string
+  status?: number
+  requestId?: string
+  retryAfter?: number
+  stack?: string
+  cause?: unknown
+}
+
+/** Shape of any error recognised by {@link isStellarKitError}. */
+export interface StellarKitErrorLike extends Error {
+  readonly [STELLARKIT_ERROR_BRAND]: true
+  readonly type: string
+  readonly status?: number
+  readonly requestId?: string
+  readonly retryAfter?: number
+  toJSON(options?: StellarKitErrorToJSONOptions): StellarKitErrorJSON
+}
+
+/**
+ * Type guard that returns `true` when `value` is a StellarKit error.
+ * Checks the `Symbol.for('stellarkit.error')` brand rather than `instanceof`,
+ * so it works across module copies and realms, and narrows the type.
+ */
+export declare function isStellarKitError(value: unknown): value is StellarKitErrorLike
 
 // ============================================================
 // MODULE DECLARATION
