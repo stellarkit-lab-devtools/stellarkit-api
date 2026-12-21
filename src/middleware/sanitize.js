@@ -2,6 +2,7 @@
  * Sanitize middleware for all incoming route parameters and query strings.
  * - Trims whitespace from all req.params and req.query string values
  * - Strips null bytes (\0) from all string inputs
+ * - Validates route params against injection patterns and a 100-character limit
  * - Returns 400 if any single param or query value exceeds 500 characters
  */
 
@@ -93,6 +94,14 @@ function sanitize(req, res, next) {
     });
   }
 
+  // Validate route params for injection patterns and length before sanitizing
+  for (const key of Object.keys(req.params || {})) {
+    const paramError = validateRouteParam(req.params[key]);
+    if (paramError) {
+      return invalidRouteParamResponse(res, paramError);
+    }
+  }
+
   // Sanitize req.params
   for (const key of Object.keys(req.params || {})) {
     req.params[key] = sanitizeString(req.params[key]);
@@ -119,3 +128,4 @@ function sanitize(req, res, next) {
 }
 
 module.exports = sanitize;
+module.exports.sanitizeAny = sanitizeAny;
