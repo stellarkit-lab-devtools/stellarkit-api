@@ -1087,4 +1087,201 @@ router.get("/operation-stats", async (req, res, next) => {
   }
 });
 
+const FEE_BUMP_STATS_DEFAULT_LEDGERS = 20;
+const FEE_BUMP_STATS_MAX_LEDGERS = 100;
+const FEE_BUMP_STATS_TX_SAMPLE_CAP = 5000;
+const FEE_BUMP_STATS_TOP_PAYERS_LIMIT = 10;
+
+/**
+ * GET /network/fee-bump-stats
+ *
+ * Measures fee-bump adoption across recent network activity. Samples up to
+ * 5,000 transactions from the most recent ledgers and returns aggregate stats
+ * on how many transactions use the fee-bump mechanism (where the fee account
+ * differs from the source account, or an inner transaction is present).
+ *
+ * Query params:
+ *   - ledgers (number, 1–100, default: 20) — number of recent ledgers to sample
+ *   - fresh  (boolean, default: false)      — bypass cache when "true"
+ *
+ * Response shape:
+ *   {
+ *     success: true,
+ *     meta: { partial: true }  // only when 5,000-tx sample cap was hit
+ *     data: {
+ *       sampledTransactions:   <number>,  // total transactions examined
+ *       feeBumpCount:          <number>,  // how many were fee bumps
+ *       feeBumpSharePercent:   <number>,  // two decimal places, 0–100
+ *       topFeePayers:          [{ address: <string>, count: <number> }],  // top 10
+ *       avgFeeBumpFeeStroops:  <number>,  // average fee_charged stroops for fee-bump txs
+ *       avgRegularFeeStroops:  <number>   // average fee_charged stroops for non-fee-bump txs
+ *     }
+ *   }
+ *
+ * Results are cached for 30 seconds.
+ *
+ * Errors:
+ *   400 — ledgers is not an integer between 1 and 100
+ *
+ * @example
+ * GET /network/fee-bump-stats
+ * GET /network/fee-bump-stats?ledgers=50
+ * GET /network/fee-bump-stats?fresh=true
+ */
+router.get("/fee-bump-stats", async (req, res, next) => {
+  try {
+    // ── Validate ?ledgers= ──────────────────────────────────────────────────
+    const rawLimit =
+      req.query.ledgers !== undefined
+        ? req.query.ledgers
+        : FEE_BUMP_STATS_DEFAULT_LEDGERS;
+    const parsed = parseInt(rawLimit, 10);
+
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > FEE_BUMP_STATS_MAX_LEDGERS) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: `ledgers must be a positive integer between 1 and ${FEE_BUMP_STATS_MAX_LEDGERS}.`,
+        },
+      });
+    }
+
+    const ledgerCount = parsed;
+    const fresh = isFreshRequest(req.query);
+    const cacheKey = `network-fee-bump-stats:${ledgerCount}`;
+
+    if (!fresh) {
+      const cached = cacheService.get(cacheKey);
+      if (cached !== undefined) {
+        res.set("X-Cache", "HIT");
+        return success(res, cached.data, cached.meta);
+      }
+    }
+
+    // ── Fetch transactions newest-first across the requested ledger window ──
+    // Horizon's transaction builder doesn't filter by ledger count directly;
+    // we fetch pages until we hit the sample cap or run out of records.
+    // Each page is capped at 200 (Horizon's max per call).
+    const PAGE_SIZE = 200;
+    const allTxs = [];
+    let partial = false;
+    let cursor;
+
+    // We need to stay within `ledgerCount` ledgers. Fetch the boundary ledger
+    // sequence first so we can stop early.
+    const ledgerResponse = await withHorizonTiming(req, () =>
+      server.ledgers().order("desc").limit(ledgerCount).call()
+    );
+    const ledgerRecords = ledgerResponse.records || [];
+    const oldestLedgerSeq =
+      ledgerRecords.length > 0
+        ? parseInt(ledgerRecords[ledgerRecords.length - 1].sequence, 10)
+        : 0;
+
+    // Page through transactions until sample cap or ledger boundary.
+    let reachedBoundary = false;
+    outer: while (allTxs.length < FEE_BUMP_STATS_TX_SAMPLE_CAP) {
+      let query = server.transactions().includeFailed(false).order("desc").limit(PAGE_SIZE);
+      if (cursor) query = query.cursor(cursor);
+
+      const response = await withHorizonTiming(req, () => query.call());
+      const records = response.records || [];
+      if (records.length === 0) break;
+
+      for (const tx of records) {
+        const txLedger = parseInt(tx.ledger_attr ?? tx.ledger, 10);
+
+        // Stop if we've gone past the oldest ledger in our window
+        if (Number.isFinite(txLedger) && txLedger < oldestLedgerSeq) {
+          reachedBoundary = true;
+          break outer;
+        }
+
+        if (allTxs.length >= FEE_BUMP_STATS_TX_SAMPLE_CAP) {
+          partial = true;
+          break outer;
+        }
+
+        allTxs.push(tx);
+      }
+
+      cursor = records[records.length - 1].paging_token;
+    }
+
+    if (!reachedBoundary && allTxs.length >= FEE_BUMP_STATS_TX_SAMPLE_CAP) {
+      partial = true;
+    }
+
+    const txs = allTxs;
+
+    // ── Classify transactions ───────────────────────────────────────────────
+    // A fee bump is a transaction whose fee_account differs from source_account,
+    // or that carries an inner_transaction field.
+    const feePayerCounts = new Map();
+    let feeBumpFeeTotal = 0;
+    let feeBumpCount = 0;
+    let regularFeeTotal = 0;
+    let regularCount = 0;
+
+    for (const tx of txs) {
+      const isFeeBump =
+        (tx.inner_transaction !== undefined && tx.inner_transaction !== null) ||
+        (tx.fee_account &&
+          tx.source_account &&
+          tx.fee_account !== tx.source_account);
+
+      const feeCharged = parseInt(tx.fee_charged ?? tx.fee ?? "0", 10);
+
+      if (isFeeBump) {
+        feeBumpCount++;
+        feeBumpFeeTotal += Number.isFinite(feeCharged) ? feeCharged : 0;
+
+        // Track the fee payer (fee_account for bumps, source_account fallback)
+        const payer = tx.fee_account || tx.source_account;
+        if (payer) {
+          feePayerCounts.set(payer, (feePayerCounts.get(payer) ?? 0) + 1);
+        }
+      } else {
+        regularCount++;
+        regularFeeTotal += Number.isFinite(feeCharged) ? feeCharged : 0;
+      }
+    }
+
+    const sampledTransactions = txs.length;
+    const feeBumpSharePercent =
+      sampledTransactions > 0
+        ? parseFloat(((feeBumpCount / sampledTransactions) * 100).toFixed(2))
+        : 0;
+
+    const avgFeeBumpFeeStroops =
+      feeBumpCount > 0 ? Math.round(feeBumpFeeTotal / feeBumpCount) : 0;
+    const avgRegularFeeStroops =
+      regularCount > 0 ? Math.round(regularFeeTotal / regularCount) : 0;
+
+    // Top fee payers sorted by count desc, capped at 10
+    const topFeePayers = Array.from(feePayerCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, FEE_BUMP_STATS_TOP_PAYERS_LIMIT)
+      .map(([address, count]) => ({ address, count }));
+
+    const data = {
+      sampledTransactions,
+      feeBumpCount,
+      feeBumpSharePercent,
+      topFeePayers,
+      avgFeeBumpFeeStroops,
+      avgRegularFeeStroops,
+    };
+
+    const meta = partial ? { meta: { partial: true } } : {};
+
+    cacheService.set(cacheKey, { data, meta }, cacheTTL.feeBumpStats);
+    res.set("X-Cache", "MISS");
+    return success(res, data, meta);
+  } catch (err) {
+    next(err);
+  }
+});
+
 module.exports = router;

@@ -244,6 +244,12 @@ const cacheTTL = {
     process.env.CACHE_TTL_BALANCE_VELOCITY_MS,
     30000
   ),
+
+  /** /network/fee-bump-stats — samples up to 5,000 txs across recent ledgers, 30 s default */
+  feeBumpStats: msToSeconds(
+    process.env.CACHE_TTL_FEE_BUMP_STATS_MS,
+    30000
+  ),
 };
 
 module.exports = cacheTTL;
