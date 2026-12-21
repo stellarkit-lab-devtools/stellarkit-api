@@ -151,6 +151,7 @@ This project is ideal for:
 | Method | Path | Description | Query Params |
 | ------ | ---- | ----------- | ------------ |
 | GET | `/claimable-balances/:id/evaluate/:accountId` | Evaluate claimability for a specific account | — |
+| GET | `/claimable-balances/:id/eligibility` | Evaluate a claimant's supported predicate tree and return passed/failed branches | `claimant` (required), `at` (optional; defaults to now) |
 
 ### Streaming
 

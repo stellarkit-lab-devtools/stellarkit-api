@@ -79,6 +79,161 @@ function evaluatePredicate(predicate, nowSeconds) {
   return { canClaim: false, reason: "Unknown or unsupported predicate type." };
 }
 
+function parseTimestamp(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === "string" && /^\d+(\.\d+)?$/.test(value)) {
+    const numericValue = Number(value);
+    return numericValue < 1e12 ? numericValue * 1000 : numericValue;
+  }
+  if (typeof value === "string") {
+    return Date.parse(value);
+  }
+  return NaN;
+}
+
+function evaluateEligibilityPredicate(predicate, atMs, path) {
+  if (!predicate || typeof predicate !== "object" || Array.isArray(predicate)) {
+    throw new UnsupportedPredicateError("Predicate must be an object.");
+  }
+
+  const keys = Object.keys(predicate);
+  if (keys.length !== 1) {
+    throw new UnsupportedPredicateError("Predicate must contain exactly one supported condition.");
+  }
+
+  const type = keys[0];
+  if (type === "unconditional" && predicate.unconditional === true) {
+    return { type, path, passed: true, explanation: "This condition is unconditional." };
+  }
+
+  if (type === "abs_before") {
+    const deadlineMs = parseTimestamp(predicate.abs_before);
+    if (!Number.isFinite(deadlineMs)) {
+      throw new UnsupportedPredicateError("abs_before must be a valid timestamp.");
+    }
+    const passed = atMs < deadlineMs;
+    return {
+      type,
+      path,
+      passed,
+      deadline: new Date(deadlineMs).toISOString(),
+      explanation: passed
+        ? "The evaluation time is before the deadline."
+        : "The evaluation time is at or after the deadline.",
+    };
+  }
+
+  if (type === "and" || type === "or") {
+    const children = predicate[type];
+    if (!Array.isArray(children) || children.length === 0) {
+      throw new UnsupportedPredicateError(`${type} must contain at least one predicate.`);
+    }
+    const branches = children.map((child, index) =>
+      evaluateEligibilityPredicate(child, atMs, `${path}.${type}[${index}]`)
+    );
+    const passed = type === "and"
+      ? branches.every((branch) => branch.passed)
+      : branches.some((branch) => branch.passed);
+    return {
+      type,
+      path,
+      passed,
+      branches,
+      explanation: type === "and"
+        ? (passed ? "All conditions passed." : "One or more conditions failed.")
+        : (passed ? "At least one condition passed." : "No conditions passed."),
+    };
+  }
+
+  if (type === "not") {
+    const branch = evaluateEligibilityPredicate(predicate.not, atMs, `${path}.not`);
+    const passed = !branch.passed;
+    return {
+      type,
+      path,
+      passed,
+      branches: [branch],
+      explanation: passed ? "The nested condition failed, so NOT passed." : "The nested condition passed, so NOT failed.",
+    };
+  }
+
+  throw new UnsupportedPredicateError(`Unsupported predicate type: ${type}.`);
+}
+
+class UnsupportedPredicateError extends Error {}
+
+function sendEligibilityError(res, status, type, message) {
+  return res.status(status).json({
+    success: false,
+    error: { type, message },
+  });
+}
+
+/**
+ * GET /claimable-balances/:id/eligibility?claimant=G...&at=
+ * Evaluates the requested claimant's supported predicate tree at a supplied time.
+ */
+router.get("/:id/eligibility", async (req, res, next) => {
+  const { id } = req.params;
+  const { claimant, at } = req.query;
+
+  if (typeof claimant !== "string" || !claimant) {
+    return sendEligibilityError(res, 400, "MissingClaimant", "Query parameter 'claimant' is required.");
+  }
+  try {
+    validateAccountId(claimant);
+  } catch {
+    return sendEligibilityError(res, 400, "InvalidClaimant", "Query parameter 'claimant' must be a valid Stellar account address.");
+  }
+
+  const atMs = at === undefined ? Date.now() : (typeof at === "string" ? parseTimestamp(at) : NaN);
+  if (!Number.isFinite(atMs)) {
+    return sendEligibilityError(res, 400, "InvalidEvaluationTime", "Query parameter 'at' must be a valid timestamp.");
+  }
+
+  try {
+    let balance;
+    try {
+      balance = await server.claimableBalances().claimableBalance(id).call();
+    } catch (err) {
+      if (err.response && err.response.status === 404) {
+        return sendEligibilityError(res, 404, "ClaimableBalanceNotFound", "Claimable balance not found.");
+      }
+      throw err;
+    }
+
+    const matchedClaimant = Array.isArray(balance.claimants)
+      ? balance.claimants.find((entry) => entry.destination === claimant)
+      : undefined;
+    if (!matchedClaimant) {
+      return sendEligibilityError(res, 404, "UnknownClaimant", "The requested account is not a claimant for this balance.");
+    }
+
+    let evaluation;
+    try {
+      evaluation = evaluateEligibilityPredicate(matchedClaimant.predicate, atMs, "root");
+    } catch (err) {
+      if (err instanceof UnsupportedPredicateError) {
+        return sendEligibilityError(res, 422, "UnsupportedPredicate", err.message);
+      }
+      throw err;
+    }
+
+    return success(res, {
+      claimant,
+      evaluatedAt: new Date(atMs).toISOString(),
+      eligible: evaluation.passed,
+      actualEligibilityDependsOnLedgerCloseTime: true,
+      explanation: "This is an estimate; actual eligibility depends on the ledger close time.",
+      branches: evaluation,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 /**
  * GET /claimable-balances/:id/evaluate/:accountId
  * Evaluates whether a specific account can currently claim a claimable balance
@@ -117,9 +272,12 @@ router.get("/:id/evaluate/:accountId", async (req, res, next) => {
     // Check if account is a claimant
     const claimant = balance.claimants.find(c => c.destination === accountId);
     if (!claimant) {
-      const err = new Error("Account is not a listed claimant for this balance.");
-      err.status = 400;
-      return next(err);
+      return sendEligibilityError(
+        res,
+        400,
+        "UnknownClaimant",
+        "Account is not a listed claimant for this balance."
+      );
     }
 
     const nowSeconds = Math.floor(Date.now() / 1000);
