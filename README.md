@@ -262,6 +262,24 @@ npm start
 
 Visit `http://localhost:3000` after startup.
 
+### Docker
+
+Build and run the container:
+
+```bash
+docker build -t stellarkit-api .
+docker run -d --name stellarkit-api -p 3000:3000 stellarkit-api
+```
+
+Verify the configured and runtime users are non-root:
+
+```bash
+docker inspect --format='{{.Config.User}}' stellarkit-api
+docker exec stellarkit-api id
+```
+
+The configured user should be `node`; the runtime `id` output should have a non-zero UID. Stop the container with `docker stop stellarkit-api`.
+
 ---
 
 ## Environment Variables Reference
