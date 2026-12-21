@@ -425,6 +425,68 @@ function validateDaysLookback(value, defaultDays = 30) {
   return parsed;
 }
 
+/**
+ * Validate a DNS domain name (used for federation addresses and TOML lookups).
+ *
+ * Rules:
+ * - must be a string, trimmed, at most 253 characters
+ * - lowercased before validation
+ * - no scheme, path, port, query or whitespace
+ * - at least two labels, each 1–63 characters of [a-z0-9-]
+ * - labels must not start or end with a hyphen
+ * - the final label (TLD) must be at least two characters and not all digits
+ *
+ * @param {*} domain - The domain name to validate.
+ * @returns {string} The normalized (lowercased) domain name.
+ * @throws {Error} A validation error (isValidation = true, status = 400) when invalid.
+ */
+function validateDomainName(domain) {
+  const fail = (msg) => {
+    const err = makeValidationError(
+      msg,
+      "domain",
+      domain,
+      "DNS domain name (e.g. example.com)"
+    );
+    err.status = 400;
+    throw err;
+  };
+
+  if (typeof domain !== "string") {
+    fail("Domain must be a valid DNS name (e.g. example.com).");
+  }
+  const normalized = domain.trim().toLowerCase();
+  if (!normalized) {
+    fail("Domain is required.");
+  }
+  if (normalized.length > 253) {
+    fail("Domain must be at most 253 characters long.");
+  }
+  if (/[\s/\\?#@:]/.test(normalized)) {
+    fail("Domain must be a bare DNS name without scheme, port or path.");
+  }
+  const labels = normalized.split(".");
+  if (labels.length < 2) {
+    fail("Domain must contain at least two labels (e.g. example.com).");
+  }
+  for (const label of labels) {
+    if (label.length < 1 || label.length > 63) {
+      fail("Each domain label must be 1–63 characters long.");
+    }
+    if (!/^[a-z0-9-]+$/.test(label)) {
+      fail("Domain labels may only contain letters, digits and hyphens.");
+    }
+    if (label.startsWith("-") || label.endsWith("-")) {
+      fail("Domain labels must not start or end with a hyphen.");
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (tld.length < 2 || /^\d+$/.test(tld)) {
+    fail("Domain must end with a valid top-level domain.");
+  }
+  return normalized;
+}
+
 module.exports = {
   validateAccountId,
   validateContractId,
@@ -439,4 +501,5 @@ module.exports = {
   validateTransactionHash,
   isValidPoolId,
   validateDaysLookback,
+  validateDomainName,
 };

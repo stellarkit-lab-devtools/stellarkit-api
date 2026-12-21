@@ -1,5 +1,44 @@
 # Streaming Guide
 
+## Multiplexed WebSocket — `/stream`
+
+Open one WebSocket at `/stream` and send JSON objects with an `op` field:
+
+```json
+{"op":"subscribe","id":"ledger-watch","topic":"ledgers"}
+{"op":"subscribe","id":"account-watch","topic":"payments","account":"YOUR_G_ADDRESS"}
+{"op":"unsubscribe","id":"account-watch"}
+{"op":"ping","id":"health-check"}
+```
+
+Topics are `ledgers`, `payments`, and `transactions`. Payments and transactions
+accept an optional valid Stellar account; omitting it watches the network.
+Ledgers does not accept an account. IDs must be unique within a connection and
+contain 1–128 characters. Server messages include:
+
+```json
+{"op":"subscribed","id":"ledger-watch","subscriptionId":"ledger-watch","topic":"ledgers"}
+{"op":"event","topic":"ledgers","subscriptionId":"ledger-watch","data":{"sequence":123}}
+{"op":"unsubscribed","id":"account-watch"}
+{"op":"pong","id":"health-check"}
+{"op":"error","id":"bad-request","type":"InvalidSubscription","message":"..."}
+```
+
+Events carry the original Horizon record in `data`. Identical topic/account
+subscriptions across connections share one upstream stream. Unsubscribing or
+disconnecting releases references; the last release closes the upstream.
+An upstream interruption emits an error for each affected subscription while
+Horizon retries its stream. A synchronous setup failure leaves no subscription;
+the client may retry with the same ID.
+
+`WS_MAX_SUBSCRIPTIONS` defaults to 10 per connection.
+`WS_SUBSCRIBE_RATE_LIMIT` defaults to 30 subscribe attempts per minute per
+connection, including invalid or duplicate attempts. Messages are limited to
+4096 bytes, including all fragments; larger frames/messages close the socket
+with code 1009. Non-JSON, binary, and unknown operations receive JSON errors.
+No historical replay is supported by this multiplexed endpoint. The existing
+`/stream/ledgers` WebSocket protocol and cursor support remain unchanged.
+
 StellarKit API exposes two real-time streaming transports: **Server-Sent Events (SSE)** for account transactions, account payments, and live ledgers, and a **WebSocket** channel for live ledger updates. This guide explains how each transport works, what events you will receive, how to reconnect gracefully, and how to close streams cleanly.
 
 ---

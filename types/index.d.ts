@@ -738,6 +738,54 @@ export interface AccountTransactionCountResponse {
 }
 
 // ============================================================
+// ERROR GUARD & SERIALISATION
+// ============================================================
+
+/**
+ * Brand key registered on every StellarKit error via `Symbol.for('stellarkit.error')`.
+ * Using a global symbol keeps the check working across duplicate package copies,
+ * dual ESM/CJS installs and separate realms (e.g. `vm` contexts).
+ */
+export declare const STELLARKIT_ERROR_BRAND: unique symbol
+
+/** Options controlling what `StellarKitError#toJSON()` includes. */
+export interface StellarKitErrorToJSONOptions {
+  /** Include the (non-enumerable) `stack` in the serialised output. Defaults to `false`. */
+  includeStack?: boolean
+  /** Include the original `cause` in the serialised output. Defaults to `false`. */
+  includeCause?: boolean
+}
+
+/** Serialised representation produced by `StellarKitError#toJSON()`. */
+export interface StellarKitErrorJSON {
+  name: string
+  type: string
+  message: string
+  status?: number
+  requestId?: string
+  retryAfter?: number
+  stack?: string
+  cause?: unknown
+}
+
+/** Shape of any error recognised by {@link isStellarKitError}. */
+export interface StellarKitErrorLike extends Error {
+  readonly [STELLARKIT_ERROR_BRAND]: true
+  readonly type: string
+  readonly status?: number
+  readonly requestId?: string
+  readonly retryAfter?: number
+  toJSON(options?: StellarKitErrorToJSONOptions): StellarKitErrorJSON
+}
+
+/**
+ * Type guard that returns `true` when `value` is a StellarKit error.
+ * Checks the `Symbol.for('stellarkit.error')` brand rather than `instanceof`,
+ * so it works across module copies and realms, and narrows the type.
+ */
+export declare function isStellarKitError(value: unknown): value is StellarKitErrorLike
+
+// ============================================================
 // MODULE DECLARATION
 // ============================================================
 

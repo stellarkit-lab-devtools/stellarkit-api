@@ -1,6 +1,7 @@
 const NodeCache = require("node-cache");
 const logger = require("../utils/logger");
 const { getCoalescedRequests } = require("../utils/singleFlight");
+const { recordCacheStatus } = require("../utils/serverTiming");
 
 // LRU cache enforcement constants
 const CACHE_MAX_ENTRIES = parseInt(process.env.CACHE_MAX_ENTRIES, 10) || 5000;
@@ -98,12 +99,14 @@ class CacheService {
       this.hits++;
       // Update access order for LRU tracking (refresh recency on read)
       this.accessOrder.set(key, Date.now());
+      recordCacheStatus("HIT");
       if (process.env.NODE_ENV !== "test") {
         logger.debug(`Cache hit: ${key}`);
       }
       return value;
     }
     this.misses++;
+    recordCacheStatus("MISS");
     if (process.env.NODE_ENV !== "test") {
       logger.debug(`Cache miss: ${key}`);
     }
@@ -131,6 +134,7 @@ class CacheService {
   set(key, value, ttlSeconds) {
     // Skip caching if key exceeds maximum length
     if (key.length > KEY_MAX_LENGTH) {
+      recordCacheStatus("BYPASS");
       if (process.env.NODE_ENV !== "test") {
         logger.debug(
           `Cache key too long (${key.length} > ${KEY_MAX_LENGTH}): ${key.substring(0, 50)}...`
@@ -226,11 +230,13 @@ class CacheService {
     if (value === undefined) {
       this.swrMeta.delete(key);
       this.misses++;
+      recordCacheStatus("MISS");
       if (process.env.NODE_ENV !== "test") logger.debug(`Cache miss: ${key}`);
       return { state: "MISS", value: undefined };
     }
 
     this.hits++;
+    recordCacheStatus("HIT");
     if (process.env.NODE_ENV !== "test") logger.debug(`Cache hit: ${key}`);
 
     const meta = this.swrMeta.get(key);
@@ -249,6 +255,7 @@ class CacheService {
     this.cache.del(key);
     this.swrMeta.delete(key);
     this.misses++;
+    recordCacheStatus("MISS");
     return { state: "MISS", value: undefined };
   }
 

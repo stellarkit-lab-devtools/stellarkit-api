@@ -9,6 +9,7 @@ const {
   isHorizonTimeoutError,
 } = require("../utils/errors");
 const logger = require("../utils/logger");
+const { childHeaders, instrumentAgent } = require("../utils/tracePropagation");
 
 const NETWORK = process.env.STELLAR_NETWORK || "testnet";
 
@@ -35,6 +36,17 @@ const httpsAgent = new https.Agent({
   keepAliveMsecs: 30000,
   maxSockets: UPSTREAM_MAX_SOCKETS
 });
+instrumentAgent(httpAgent);
+instrumentAgent(httpsAgent);
+
+// SDK shared Axios clients also cover versions that use their own agents.
+for (const client of new Set([Horizon.AxiosClient, rpc.AxiosClient])) {
+  if (!client || !client.interceptors) continue;
+  client.interceptors.request.use((config) => {
+    config.headers = { ...config.headers, ...childHeaders() };
+    return config;
+  });
+}
 
 const HORIZON_URLS = {
   testnet: "https://horizon-testnet.stellar.org",
@@ -71,7 +83,7 @@ const horizonUrl = publicUrl.toString().replace(/\/$/, "");
 async function fetchHorizon(path = "", options = {}) {
   return failover.request(async (_client, base) => {
     const url = new URL(`${base.replace(/\/$/, "")}/${path.replace(/^\//, "")}`);
-    const headers = { ...options.headers };
+    const headers = { ...options.headers, ...childHeaders() };
     if (url.username || url.password) {
       headers.Authorization = `Basic ${Buffer.from(`${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`).toString("base64")}`;
       url.username = "";

@@ -60,6 +60,7 @@ const coerceQueryParams = require("./middleware/coerceQueryParams");
 const etagMiddleware = require("./middleware/etag");
 const routeCounter = require("./middleware/routeCounter");
 const metricsService = require("./services/metrics");
+const serverTiming = require("./middleware/serverTiming");
 
 const networkStatusRouter = require("./routes/networkStatus");
 const webhooksRouter = require("./routes/webhooks");
@@ -89,6 +90,8 @@ const app = express();
 // Disable server identification header for security
 app.disable("x-powered-by");
 app.use(requestIdMiddleware);
+app.use(require("./middleware/traceContext"));
+app.use(requestContextMiddleware);
 app.use(require("./middleware/urlLimits"));
 const { normalizeAmountFields } = require("./utils/response");
 
@@ -221,8 +224,11 @@ app.use(restrictHttpMethods);
 app.use(compression({ threshold: 1024 }));
 // CORS configuration
 const allowedOriginsEnv = process.env.ALLOWED_ORIGINS;
+const configuredCorsOrigins = allowedOriginsEnv
+  ? allowedOriginsEnv.split(",").map((o) => o.trim()).filter(Boolean)
+  : [];
 if (allowedOriginsEnv) {
-  const allowedOrigins = allowedOriginsEnv.split(",").map((o) => o.trim());
+  const allowedOrigins = configuredCorsOrigins;
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin) {
@@ -247,6 +253,18 @@ if (allowedOriginsEnv) {
 } else {
   app.use(cors());
 }
+
+// ── Server-Timing ───────────────────────────────────────────────────────────
+// Emits `Server-Timing: total;dur=<ms>, upstream;dur=<ms>;desc="horizon",
+// cache;desc="HIT|MISS|BYPASS"` on every response so browser dev tools can
+// chart where request time is spent. Disabled with SERVER_TIMING=false.
+app.use(
+  serverTiming({
+    enabled: process.env.SERVER_TIMING !== "false",
+    timingAllowOrigin: configuredCorsOrigins,
+  })
+);
+
 app.use(requestLogger);
 const i18nMiddleware = require('./middleware/i18n');
 app.use(i18nMiddleware);
@@ -334,6 +352,15 @@ app.get("/health/ready", (_req, res) => {
 // ── API Key Authentication ─────────────────────────────────────────────────────
 app.use(apiKeyMiddleware);
 
+app.get("/usage", async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    res.json(await rateLimiter.getUsage(req));
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ── Disabled Routes ──────────────────────────────────────────────────────────
 // Mount before route handlers so disabled routes never make upstream calls.
 const disabledRoutesEnv = process.env.DISABLED_ROUTES || "";
@@ -412,6 +439,8 @@ accountsBatchRouter.post("/multisig-info", validateBody(schemas.multisigInfo), a
   }
 });
 app.use("/accounts", accountsBatchRouter);
+// NOTE: /account/:id/changes (long-poll change feed) is mounted by the account
+// router and is exempted from the global request timeout inside that router.
 app.use("/account", etagMiddleware, accountRouter);
 app.use("/account", recurringPaymentsRouter);
 app.use("/account", etagMiddleware, accountCounterpartiesRouter);
@@ -459,6 +488,7 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/account/:id/balances", description: "XLM and asset balances for an account" },
         { method: "GET", path: "/account/:id/history", description: "Unified activity feed combining account operations and effects" },
         { method: "GET", path: "/account/:id/sequence", description: "Current sequence number for an account" },
+        { method: "GET", path: "/account/:id/changes", description: "Long-poll change feed from a cursor (?cursor=, ?wait=)" },
         { method: "GET", path: "/account/:id/freeze-status/:assetCode/:assetIssuer", description: "Check if an asset is frozen on an account" },
         { method: "GET", path: "/account/:id/can-receive/:assetCode/:assetIssuer", description: "Check if an account can receive a specific asset" },
         { method: "POST", path: "/account/:id/multisig-plan", description: "Plan multisig transactions by calculating signer combinations for each threshold" },
@@ -793,171 +823,3 @@ app.get("/", (req, res) => {
           method: "GET",
           path: "/liquidity-pools/:id/profitability",
           description: "Estimate annualized fee income for a liquidity pool",
-        },
-
-        {
-          method: "GET",
-          path: "/dex/price/:sellAsset/:buyAsset",
-          description:
-            "Calculate effective exchange rate via best DEX payment path",
-        },
-        {
-          method: "GET",
-          path: "/dex/top-markets",
-          description:
-            "Top DEX trading pairs by volume with spread (optional ?limit=, default 10, max 50)",
-        },
-        {
-          method: "GET",
-          path: "/dex/volume-leaders",
-          description:
-            "Top assets by 24h DEX volume against XLM (optional ?limit=, default 10, max 50)",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/payment-counterparty-risk",
-          description:
-            "Risk assessment of an account's top payment counterparties (optional ?limit=, default 10, max 20)",
-        },
-        {
-          method: "GET",
-          path: "/account/:id/offers-summary",
-          description:
-            "Open offer count, amount locked in sell offers and committed in buy offers per asset, and oldest offer age (cached; ?fresh=true bypasses cache)",
-        },
-        {
-          method: "GET",
-          path: "/liquidity-pools/:id/reserve-ratio",
-          description:
-            "Get reserve ratio and drift from equal for a liquidity pool",
-        },
-
-        {
-          method: "GET",
-          path: "/utils/friendbot/:accountId",
-          description: "Fund a testnet account via Friendbot (testnet only)",
-        },
-        {
-          method: "GET",
-          path: "/utils/convert?xlm=:xlm",
-          description: "Convert between XLM and stroops",
-        },
-        {
-          method: "GET",
-          path: "/utils/validate-account?id=:id",
-          description: "Validate a Stellar public key format (no Horizon call)",
-        },
-        {
-          method: "GET",
-          path: "/utils/validate-hash?hash=:hash",
-          description:
-            "Validate a Stellar transaction hash format (no Horizon call)",
-        },
-        {
-          method: "GET",
-          path: "/utils/network-passphrase",
-          description:
-            "Get the Stellar network passphrase for the configured network",
-        },
-        {
-          method: "WS",
-          path: "/stream/ledgers",
-          description: "Real-time stream of live Stellar ledger updates",
-        },
-        {
-          method: "GET",
-          path: "/cache/stats",
-          description: "Cache hit rate and performance statistics",
-        },
-      ],
-      docs: "https://github.com/stellarkit-lab-devtools/stellarkit-api#readme",
-    },
-  });
-});
-
-// ── 404 ───────────────────────────────────────────────────────────────────────
-app.use((req, res) => {
-  res.status(404).json({
-    success: false,
-    error: {
-      type: "NotFound",
-      message: `Route ${req.method} ${req.path} not found. Visit / for available endpoints.`,
-    },
-  });
-});
-
-// ── Global Error Handler ──────────────────────────────────────────────────────
-app.use(errorHandler);
-
-// ── Disabled Routes: warn on unmatched patterns ─────────────────────────────
-// After all routes are mounted, check whether any DISABLED_ROUTES patterns
-// match no registered route.  We collect mount points from the Express router
-// stack (the `path` property on each layer).
-if (disabledRoutesEnv) {
-  const registeredPaths = [];
-  if (app._router && app._router.stack) {
-    for (const layer of app._router.stack) {
-      if (typeof layer.path === "string" && layer.path) {
-        registeredPaths.push(layer.path);
-      } else if (layer.route && layer.route.path) {
-        registeredPaths.push(layer.route.path);
-      }
-    }
-  }
-  const patterns = disabledRoutesEnv.split(",").map((s) => s.trim()).filter(Boolean);
-  for (const pattern of patterns) {
-    let matches = false;
-    if (/^[A-Z]+\s+\//.test(pattern)) {
-      const pathPart = pattern.split(/\s+/).slice(1).join(" ");
-      matches = registeredPaths.some((p) => p === pathPart || p.startsWith(pathPart.replace(/\/$/, "") + "/") || pathPart.startsWith(p.replace(/\/$/, "") + "/"));
-    } else if (pattern.endsWith("/*")) {
-      const prefix = pattern.slice(0, -1);
-      matches = registeredPaths.some((p) => p === prefix.slice(0, -1) || p.startsWith(prefix));
-    } else {
-      matches = registeredPaths.some((p) => p === pattern || p.startsWith(pattern + "/") || pattern.startsWith(p + "/"));
-    }
-    if (!matches) {
-      logger.warn(`DISABLED_ROUTES: pattern "${pattern}" matches no registered routes`);
-    }
-  }
-}
-
-// ── Start ────────────────────────────────────────────────────────────────────
-function startServer({
-  appInstance = app,
-  port = PORT,
-  logger = console,
-  setupWebSocketHook = setupWebSocket,
-} = {}) {
-  const httpServer = appInstance.listen(port, () => {
-    const pkg = require("../package.json");
-    const rawCommit = process.env.GIT_SHA || null;
-    const commit = rawCommit ? rawCommit.slice(0, 7) : null;
-    const builtAt = process.env.BUILD_TIME || null;
-
-    logger.log(`\n🚀 StellarKit API running on port ${port}`);
-    logger.log(`🌐 Network : ${process.env.STELLAR_NETWORK || "testnet"}`);
-    logger.log(`📦 Version : ${pkg.version}${commit ? ` (${commit})` : ""}`);
-    if (builtAt) logger.log(`🕐 Built   : ${builtAt}`);
-    logger.log(`📖 Docs    : http://localhost:${port}/\n`);
-
-    warmStartupCaches({ logger }).catch((err) => {
-      logger.error(`[CACHE WARM] startup warmup failed: ${err.message}`);
-    });
-
-    // Start the background readiness probe so /health/ready reflects
-    // Horizon connectivity without per-request upstream calls.
-    readinessProbe.start(() => server);
-  });
-
-  setupWebSocketHook(httpServer);
-  contractEventPoller.start();
-  return httpServer;
-}
-
-if (require.main === module) {
-  startServer();
-}
-
-module.exports = app;
-module.exports.startServer = startServer;

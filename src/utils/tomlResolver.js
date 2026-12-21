@@ -178,21 +178,20 @@ function parseStellarToml(content) {
 async function fetchStellarTomlResult(homeDomain, timeout = 5000) {
   if (!homeDomain) return { toml: null, reason: "no_home_domain" };
 
-  let response;
+  let content;
   try {
-    const tomlUrl = `https://${homeDomain}/.well-known/stellar.toml`;
-    response = await axios.get(tomlUrl, {
-      timeout,
-      headers: {
-        "User-Agent": "StellarKit-API/1.0",
-      },
-    });
+    const result = await safeFetchToml(homeDomain, { timeout });
+    if (!result || !result.ok) {
+      const reason = result && result.reason ? result.reason : "toml_unreachable";
+      return { toml: null, reason };
+    }
+    content = result.content;
   } catch (error) {
     return { toml: null, reason: "toml_unreachable" };
   }
 
   try {
-    const toml = parseStellarToml(response.data);
+    const toml = parseStellarToml(content);
     if (!toml || typeof toml !== "object" || Array.isArray(toml) || Object.keys(toml).length === 0) {
       return { toml: null, reason: "toml_invalid" };
     }
