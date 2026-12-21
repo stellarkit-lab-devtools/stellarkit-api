@@ -27,6 +27,7 @@ const networkStatusRouter = require("./routes/networkStatus");
 const feeEstimateRouter = require("./routes/feeEstimate");
 const accountRouter = require("./routes/account");
 const transactionsRouter = require("./routes/transactions");
+const txRouter = require("./routes/tx");
 const assetRouter = require("./routes/asset");
 const dexRouter = require("./routes/dex");
 const liquidityPoolRouter = require("./routes/liquidityPool");
@@ -169,6 +170,16 @@ app.use(compression({ threshold: 1024 }));
 app.use(cors());
 app.use(requestIdMiddleware);
 app.use(contentTypeValidator);
+app.use("/tx/decode", express.json({ limit: "80kb" }));
+app.use("/tx/decode", (err, req, res, next) => {
+  if (err) {
+    return res.status(400).json({
+      success: false,
+      error: { type: "InvalidEnvelope", message: "Request body is malformed or too large." },
+    });
+  }
+  next();
+});
 app.use(bodySizeLimit);
 app.use(hpp({ whitelist: ["limit", "order", "cursor", "operations"] }));
 app.use(
@@ -227,6 +238,7 @@ const accountCounterpartiesRouter = require("./routes/account.counterparties");
 app.use("/account", etagMiddleware, accountRouter);
 app.use("/account", etagMiddleware, accountCounterpartiesRouter);
 app.use("/transactions", transactionsRouter);
+app.use("/tx", txRouter);
 app.use("/asset", etagMiddleware, assetRouter);
 app.use("/dex", etagMiddleware, dexRouter);
 app.use("/liquidity-pools", etagMiddleware, liquidityPoolRouter);
@@ -269,6 +281,7 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/account/:id/volume", description: "Total transaction volume by asset over a time period" },
         { method: "GET", path: "/transactions/:id", description: "Transaction history for an account" },
         { method: "GET", path: "/transactions/:id/operations", description: "Operation history for an account" },
+        { method: "POST", path: "/tx/decode", description: "Decode and inspect a Stellar transaction envelope without querying Horizon" },
         { method: "GET", path: "/claimable-balances/:id/evaluate/:accountId", description: "Evaluate claimability of a balance for a specific account" },
         { method: "GET", path: "/claimable-balances/:id/eligibility?claimant=G...&at=", description: "Evaluate a claimant's predicate tree at a supplied time with branch results" },
         { method: "GET", path: "/asset/:code/:issuer", description: "Asset metadata and statistics" },

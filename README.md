@@ -171,6 +171,7 @@ This project is ideal for:
 
 | Method | Path | Description | Query Params |
 | ------ | ---- | ----------- | ------------ |
+| POST | `/tx/decode` | Decode a regular or fee-bump transaction envelope without querying Horizon | JSON body: `envelope` (base64 XDR) |
 | GET | `/utils/friendbot/:accountId` | Fund a testnet account via Friendbot | — |
 | GET | `/utils/convert` | Convert between XLM and stroops | `xlm` or `stroops` |
 | GET | `/utils/validate-account` | Validate a Stellar public key format | `id` |
