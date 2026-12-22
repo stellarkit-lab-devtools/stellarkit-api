@@ -17,7 +17,7 @@ import type {
   TransactionSearchResponse,
 } from "../types/index.d";
 import {
-  request,
+  request as httpRequest,
   resolveFetch,
   StellarKitConfigurationError,
   StellarKitNetworkError,
@@ -185,7 +185,7 @@ export class StellarKitClient {
 
     const startedAt = Date.now();
     const promise = (async () => {
-      const response = await request(this.fetchImplementation, urlString, {
+      const response = await httpRequest(this.fetchImplementation, urlString, {
         method,
         headers,
         body,
@@ -244,6 +244,160 @@ export class StellarKitClient {
       if (oldest === undefined) break;
       this._cache.delete(oldest);
     }
+  }
+
+  // ── Public escape-hatch methods ───────────────────────────────────────────
+
+  /**
+   * Make a typed request to any API endpoint.
+   *
+   * @param method - HTTP method (e.g. 'GET', 'POST')
+   * @param path - API path starting with '/' (absolute URLs are rejected)
+   * @param options - Optional query params, body, extra headers, and AbortSignal
+   * @returns The unwrapped `data` field from the API response envelope
+   * @throws {StellarKitError} On non-2xx responses or invalid path
+   */
+  async request<T = unknown>(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | number | boolean | null | undefined>;
+      body?: unknown;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<T> {
+    if (/^https?:\/\//i.test(path)) {
+      throw new StellarKitError(
+        "Absolute URLs are not allowed; path must start with /",
+        400,
+        "ConfigurationError",
+      );
+    }
+    if (!path.startsWith("/")) {
+      throw new StellarKitError(
+        "path must start with /",
+        400,
+        "ConfigurationError",
+      );
+    }
+
+    let urlString = `${this.baseUrl}${path}`;
+    if (options.query) {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(options.query)) {
+        if (value !== undefined && value !== null) {
+          params.append(key, String(value));
+        }
+      }
+      const qs = params.toString();
+      if (qs) urlString += `?${qs}`;
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Accept": "application/json",
+    };
+    if (this.apiKey) headers["x-api-key"] = this.apiKey;
+    if (options.headers) Object.assign(headers, options.headers);
+
+    const response = await httpRequest(this.fetchImplementation, urlString, {
+      method,
+      headers,
+      body: options.body !== undefined && options.body !== null
+        ? (typeof options.body === "string" ? options.body : JSON.stringify(options.body))
+        : null,
+      signal: options.signal,
+    });
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new StellarKitError(
+        result?.error?.message || response.statusText,
+        response.status,
+        result?.error?.type || "ApiError",
+      );
+    }
+
+    return result.data as T;
+  }
+
+  /**
+   * Make a typed request to any API endpoint, returning `data` plus all other
+   * top-level response fields (e.g. `success`, `rateLimit`) in `meta`.
+   *
+   * @param method - HTTP method (e.g. 'GET', 'POST')
+   * @param path - API path starting with '/' (absolute URLs are rejected)
+   * @param options - Optional query params, body, extra headers, and AbortSignal
+   * @returns `{ data, meta }` where `meta` holds `success` and any other envelope fields
+   * @throws {StellarKitError} On non-2xx responses or invalid path
+   */
+  async requestWithMeta<T = unknown>(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | number | boolean | null | undefined>;
+      body?: unknown;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ data: T; meta: Record<string, unknown> }> {
+    if (/^https?:\/\//i.test(path)) {
+      throw new StellarKitError(
+        "Absolute URLs are not allowed; path must start with /",
+        400,
+        "ConfigurationError",
+      );
+    }
+    if (!path.startsWith("/")) {
+      throw new StellarKitError(
+        "path must start with /",
+        400,
+        "ConfigurationError",
+      );
+    }
+
+    let urlString = `${this.baseUrl}${path}`;
+    if (options.query) {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(options.query)) {
+        if (value !== undefined && value !== null) {
+          params.append(key, String(value));
+        }
+      }
+      const qs = params.toString();
+      if (qs) urlString += `?${qs}`;
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "Accept": "application/json",
+    };
+    if (this.apiKey) headers["x-api-key"] = this.apiKey;
+    if (options.headers) Object.assign(headers, options.headers);
+
+    const response = await httpRequest(this.fetchImplementation, urlString, {
+      method,
+      headers,
+      body: options.body !== undefined && options.body !== null
+        ? (typeof options.body === "string" ? options.body : JSON.stringify(options.body))
+        : null,
+      signal: options.signal,
+    });
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new StellarKitError(
+        result?.error?.message || response.statusText,
+        response.status,
+        result?.error?.type || "ApiError",
+      );
+    }
+
+    const { data, ...meta } = result;
+    return { data: data as T, meta: meta as Record<string, unknown> };
   }
 
   /**

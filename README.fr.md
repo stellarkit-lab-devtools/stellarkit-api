@@ -160,6 +160,7 @@ Ce projet est idéal pour :
 | ------- | ------ | ----------- | --------------------- |
 | GET | `/asset/:code/:issuer` | Métadonnées et statistiques de l'actif | `fresh` |
 | GET | `/asset/:code/:issuer/holders` | Comptes détenant un actif, paginés | `limit`, `order`, `cursor` |
+| GET | `/asset/:code/:issuer/holders/snapshot` | Exporte tous les détenteurs d'un actif en NDJSON ou CSV (émetteur exclu, soldes à sept décimales) | `format`, `minBalance`, `cursor` |
 | GET | `/asset/:code/:issuer/distribution` | Concentration des détenteurs et coefficient de Gini | — |
 | GET | `/asset/:code/:issuer/supply` | Décomposition de l'offre totale, circulante et bloquée | — |
 | GET | `/asset/:code/:issuer/verify` | Vérifier l'émetteur via les flags, home_domain et stellar.toml | — |
@@ -239,6 +240,10 @@ Soroban est la plateforme de contrats intelligents de Stellar pour exécuter des
 Un contrat Soroban est référencé par un **ID de contrat**, qui est l'adresse utilisée pour invoquer le contrat après son déploiement. Le **hash WASM** du contrat est le résumé du binaire du contrat compilé et identifie de manière unique le code du contrat stocké et exécuté sur le réseau.
 
 StellarKit API prend en charge l'inspection des contrats Soroban via trois endpoints : `GET /soroban/contract/:id` recherche les détails du contrat par ID de contrat, `GET /soroban/contract/:id/storage` renvoie les entrées de stockage d'instance du contrat, et `GET /soroban/contract/:id/functions` renvoie les noms de fonctions exportées, les types de paramètres et les types de retour analysés depuis l'ABI du contrat.
+
+| Méthode | Chemin | Description | Paramètres de requête |
+| ------ | ---- | ----------- | ------------ |
+| GET | `/soroban/contract/:id/storage/entry` | Lit une entrée de stockage persistante, temporaire ou d'instance par clé | `keyType`, `key`, `durability`, `fresh` |
 
 Consultez [docs/soroban.md](docs/soroban.md) pour une présentation complète avec des exemples curl et des réponses d'exemple.
 

@@ -192,6 +192,7 @@ Authorization checks use each operation's low, medium, or high threshold. `allow
 | ------ | ---- | ----------- | ------------ |
 | GET | `/asset/:code/:issuer` | Asset metadata and statistics | `fresh` |
 | GET | `/asset/:code/:issuer/holders` | Paginated accounts holding an asset | `limit`, `order`, `cursor` |
+| GET | `/asset/:code/:issuer/holders/snapshot` | Export every holder as NDJSON or CSV (issuer excluded, seven-decimal balances) | `format`, `minBalance`, `cursor` |
 | GET | `/asset/:code/:issuer/distribution` | Holder concentration and Gini coefficient | — |
 | GET | `/asset/:code/:issuer/supply` | Total, circulating, and locked supply breakdown | — |
 | GET | `/asset/:code/:issuer/verify` | Verify issuer via flags, home_domain, and stellar.toml | — |
@@ -275,6 +276,10 @@ Soroban is Stellar’s smart contract platform for running WebAssembly (WASM) co
 A Soroban contract is referenced by a **contract ID**, which is the address used to invoke the contract after it has been deployed. The contract’s **WASM hash** is the digest of the compiled contract binary and uniquely identifies the contract code that is stored and executed on the network.
 
 StellarKit API supports Soroban contract inspection through three endpoints: `GET /soroban/contract/:id` looks up contract details by contract ID, including the associated WASM hash and ledger metadata, `GET /soroban/contract/:id/storage` returns the contract's instance-storage entries, and `GET /soroban/contract/:id/functions` returns exported function names, parameter types, and return types parsed from the contract ABI. Together they make it easier to combine traditional Stellar account workflows with Soroban contract interactions.
+
+| Method | Path | Description | Query Params |
+| ------ | ---- | ----------- | ------------ |
+| GET | `/soroban/contract/:id/storage/entry` | Read one persistent, temporary or instance storage entry by key | `keyType`, `key`, `durability`, `fresh` |
 
 See [docs/soroban.md](docs/soroban.md) for a full walkthrough with curl examples and sample responses. To monitor a deployed contract over time, see [docs/soroban-monitoring.md](docs/soroban-monitoring.md).
 
