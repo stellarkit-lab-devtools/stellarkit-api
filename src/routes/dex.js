@@ -1009,4 +1009,148 @@ router.get("/price-history/:sellAsset/:buyAsset", async (req, res, next) => {
   }
 });
 
+/**
+ * GET /dex/candles/:sellAsset/:buyAsset
+ *
+ * Returns OHLC candle data for a trading pair from Horizon's trade aggregations.
+ * Accepts resolution, startTime, and endTime query parameters.
+ *
+ * Query parameters:
+ *   - resolution: required, one of 1m, 5m, 15m, 1h, 1d (native Horizon resolutions)
+ *   - startTime: optional, ISO 8601 string (defaults to 24h ago)
+ *   - endTime: optional, ISO 8601 string (defaults to now)
+ *   - limit: optional, 1–300 (default 300, max imposed by Horizon)
+ *
+ * Response includes: open, high, low, close, volumes (base and counter), trade count
+ */
+router.get("/candles/:sellAsset/:buyAsset", async (req, res, next) => {
+  try {
+    const { sellAsset, buyAsset } = req.params;
+    const resolution = req.query.resolution;
+    const startTimeStr = req.query.startTime;
+    const endTimeStr = req.query.endTime;
+    const limitStr = req.query.limit;
+
+    // Validate resolution
+    const VALID_RESOLUTIONS = ["1m", "5m", "15m", "1h", "1d"];
+    if (!resolution || !VALID_RESOLUTIONS.includes(resolution)) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: `Query param 'resolution' must be one of: ${VALID_RESOLUTIONS.join(", ")}.`,
+          field: "resolution",
+          receivedValue: resolution,
+        },
+      });
+    }
+
+    // Parse and validate assets
+    let baseAsset, counterAsset;
+    try {
+      baseAsset = parseDexAssetParam(sellAsset);
+      counterAsset = parseDexAssetParam(buyAsset);
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        error: { type: "ValidationError", message: err.message },
+      });
+    }
+
+    // Parse time range
+    let startTime, endTime;
+    try {
+      startTime = startTimeStr ? new Date(startTimeStr) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+      endTime = endTimeStr ? new Date(endTimeStr) : new Date();
+
+      if (isNaN(startTime.getTime())) {
+        throw new Error("Invalid startTime format");
+      }
+      if (isNaN(endTime.getTime())) {
+        throw new Error("Invalid endTime format");
+      }
+      if (startTime >= endTime) {
+        throw new Error("startTime must be before endTime");
+      }
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: `Time range error: ${err.message}. Use ISO 8601 format (e.g. 2024-01-15T12:00:00Z).`,
+        },
+      });
+    }
+
+    // Validate and parse limit
+    let limit = 300;
+    if (limitStr !== undefined) {
+      const parsed = parseInt(limitStr, 10);
+      if (isNaN(parsed) || parsed < 1 || parsed > 300) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            type: "ValidationError",
+            message: "Query param 'limit' must be a number between 1 and 300.",
+          },
+        });
+      }
+      limit = parsed;
+    }
+
+    // Build cache key and check cache
+    const cacheKey = `dex:candles:${sellAsset}:${buyAsset}:${resolution}:${startTime.toISOString()}:${endTime.toISOString()}:${limit}`;
+    const fresh = req.query.fresh === "true";
+
+    if (!fresh) {
+      const cached = cacheService.get(cacheKey);
+      if (cached) {
+        res.set("X-Cache", "HIT");
+        return success(res, cached);
+      }
+    }
+
+    // Fetch trade aggregations from Horizon
+    const aggregationsResponse = await server
+      .tradeAggregations(baseAsset, counterAsset)
+      .resolution(resolution)
+      .startTime(startTime.getTime())
+      .endTime(endTime.getTime())
+      .order("asc")
+      .limit(limit)
+      .call();
+
+    const records = aggregationsResponse.records || [];
+
+    // Transform aggregation records to OHLC format
+    const candles = records.map((agg) => ({
+      timestamp: agg.timestamp,
+      open: parseFloat(agg.open),
+      high: parseFloat(agg.high),
+      low: parseFloat(agg.low),
+      close: parseFloat(agg.close),
+      baseVolume: parseFloat(agg.base_volume),
+      counterVolume: parseFloat(agg.counter_volume),
+      tradeCount: agg.trade_count,
+    }));
+
+    const data = {
+      pair: `${sellAsset}/${buyAsset}`,
+      resolution,
+      startTime: startTime.toISOString(),
+      endTime: endTime.toISOString(),
+      candleCount: candles.length,
+      candles,
+    };
+
+    // Cache the result (5 minute TTL for OHLC data)
+    cacheService.set(cacheKey, data, 5 * 60 * 1000);
+    res.set("X-Cache", "MISS");
+
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+});
+
 module.exports = router;
