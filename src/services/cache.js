@@ -4,7 +4,7 @@ const { getCoalescedRequests } = require("../utils/singleFlight");
 const { recordCacheStatus } = require("../utils/serverTiming");
 
 // LRU cache enforcement constants
-const CACHE_MAX_ENTRIES = parseInt(process.env.CACHE_MAX_ENTRIES, 10) || 5000;
+const CACHE_MAX_ENTRIES = parseInt(/** @type {string} */ (process.env.CACHE_MAX_ENTRIES), 10) || 5000;
 const KEY_MAX_LENGTH = 512;
 
 /**
@@ -67,7 +67,7 @@ class CacheService {
 
     // Opt-in stale-while-revalidate window (milliseconds). 0 disables SWR.
     // Configured through CACHE_SWR_MS; see src/config/cacheConfig.js.
-    const configuredSwr = parseInt(process.env.CACHE_SWR_MS, 10);
+    const configuredSwr = parseInt(/** @type {string} */ (process.env.CACHE_SWR_MS), 10);
     this.swrMs = Number.isFinite(configuredSwr) && configuredSwr > 0 ? configuredSwr : 0;
 
     // SWR metadata kept outside node-cache: node-cache drops entries at their
@@ -359,7 +359,7 @@ class CacheService {
    *
    * `evictions` counts both LRU-triggered evictions and manual deletes.
    *
-   * @returns {{ hits: number, misses: number, hitRate: string, cachedKeys: number, evictions: number, coalescedRequests: number }}
+   * @returns {{ hits: number, misses: number, hitRate: string, cachedKeys: number, evictions: number, negativeHits: number, coalescedRequests: number }}
    */
   getStats() {
     const total = this.hits + this.misses;

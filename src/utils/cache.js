@@ -1,5 +1,5 @@
 const NodeCache = require("node-cache");
-const { recordCacheStatus } = require("./requestTiming");
+const { recordCacheStatus } = require("./serverTiming");
 
 function createCache() {
   const cache = new NodeCache({ stdTTL: 60, checkperiod: 12, useClones: false });

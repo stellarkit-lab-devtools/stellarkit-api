@@ -16,6 +16,7 @@ Thank you for your interest in contributing! StellarKit API participates in the 
 - [🧩 Code Patterns](#-code-patterns)
 - [🧱 Code Style](#-code-style)
 - [🔍 Linting](#-linting)
+- [🧪 Type Checking](#-type-checking)
 - [💬 Questions?](#-questions)
 
 ---
@@ -120,6 +121,7 @@ Changelog-worthy release notes go in [`CHANGELOG.md`](CHANGELOG.md). Reusable he
 ## ✅ PR Checklist
 
 - [ ] `npm test` passes
+- [ ] `npm run typecheck` passes
 - [ ] New functionality has tests
 - [ ] Code follows existing patterns (async/await, centralised error handling)
 - [ ] New endpoints pass the checklist in the [Code Patterns Guide](docs/code-patterns.md#checklist)
@@ -159,6 +161,18 @@ This project uses ESLint with `eslint:recommended` rules.
 - Run: `npm run lint`
 - To auto-fix issues: `npm run lint:fix`
 - Expected: lint should pass with no errors before opening a PR.
+
+## 🧪 Type Checking
+
+The code is plain JavaScript, but TypeScript checks `src/utils/**` using its JSDoc comments. This catches wrong arguments and missing null checks before runtime. It emits no files.
+
+- Run: `npm run typecheck` (settings are in `tsconfig.check.json`). CI runs it too.
+- Fix errors by correcting the JSDoc or adding a cast such as `/** @type {string} */ (value)`. A type fix must not change behaviour.
+- Errors that carry extra fields use the shared `ApiError` type: `/** @type {import("./errors").ApiError} */`.
+- Never use `@ts-nocheck`. Use `@ts-ignore` only as a last resort, with the reason on the same line.
+- Files that `src/utils` imports are checked as well, currently `src/config/stellar.js`, `src/config/cacheConfig.js`, `src/services/cache.js` and `src/middleware/traceContext.js`.
+
+**Not covered yet:** `src/routes`, `src/middleware`, `src/services` and `src/config` (apart from the files above), `src/index.js`, `src/websocket.js`, `scripts`, `examples` and `tests`. To cover another directory, add it to `include` in `tsconfig.check.json` and fix what it reports.
 
 
 

@@ -46,6 +46,8 @@ const { cacheKey: buildCacheKey } = require("./utils/cacheKey");
 
 const rateLimiter = require("./middleware/rateLimiter");
 const { buildDisabledRoutesMiddleware } = require("./middleware/disabledRoutes");
+const { buildAllowedAccountsMiddleware } = require("./middleware/allowedAccounts");
+const { loadAllowedAccounts } = require("./config/allowedAccounts");
 const readinessProbe = require("./services/readinessProbe");
 const restrictHttpMethods = require("./middleware/restrictHttpMethods");
 const contentTypeValidator = require("./middleware/contentTypeValidator");
@@ -440,6 +442,8 @@ accountsBatchRouter.post("/multisig-info", validateBody(schemas.multisigInfo), a
   }
 });
 app.use("/accounts", accountsBatchRouter);
+// Must stay ahead of every /account router: blocked accounts get no upstream call.
+app.use("/account/:id", buildAllowedAccountsMiddleware(loadAllowedAccounts()));
 app.use("/account", etagMiddleware, accountRouter);
 app.use("/account", recurringPaymentsRouter);
 app.use("/account", etagMiddleware, accountCounterpartiesRouter);
@@ -809,6 +813,11 @@ app.get("/", (req, res) => {
           method: "GET",
           path: "/network/ledger-timing",
           description: "Analyze network ledger close time consistency",
+        },
+        {
+          method: "GET",
+          path: "/network/ledgers/:sequence/transactions",
+          description: "Transactions included in a closed ledger (?includeFailed=true adds failed ones)",
         },
         {
           method: "GET",

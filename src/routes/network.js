@@ -1,7 +1,9 @@
 const express = require("express");
 const router = express.Router();
 const { server, fetchHorizon } = require("../config/stellar");
-const { success } = require("../utils/response");
+const { success, toISOTimestamp } = require("../utils/response");
+const { cacheKey: buildCacheKey, isFresh } = require("../utils/cacheKey");
+const { parsePaginationParams, resolveCursorForPage } = require("../utils/pagination");
 const StellarKitError = require("../utils/StellarKitError");
 const cacheService = require("../services/cache");
 const cacheTTL = require("../config/cacheConfig");
@@ -937,13 +939,6 @@ const OPERATION_STATS_DEFAULT_SAMPLE = 1000;
 const OPERATION_STATS_MAX_SAMPLE = 5000;
 const OPERATION_STATS_PAGE_SIZE = 200;
 
-// Soroban operation types that count toward soroban share
-const SOROBAN_OPERATION_TYPES = [
-  "invoke_host_function",
-  "extend_footprint_ttl",
-  "restore_footprint",
-];
-
 /**
  * GET /network/operation-stats
  * Samples the most recent operations and returns a breakdown by type.
@@ -1058,7 +1053,7 @@ router.get("/operation-stats", async (req, res, next) => {
       const percent = totalOperations > 0 ? parseFloat(((count / totalOperations) * 100).toFixed(2)) : 0;
       byType.push({ type, count, percent });
 
-      if (SOROBAN_OPERATION_TYPES.includes(type)) {
+      if (SOROBAN_OPERATION_TYPES.has(type)) {
         sorobanCount += count;
       }
     }
@@ -1281,6 +1276,122 @@ router.get("/fee-bump-stats", async (req, res, next) => {
     return success(res, data, meta);
   } catch (err) {
     next(err);
+  }
+});
+
+// Horizon stores ledger sequences as signed 32-bit integers.
+const MAX_LEDGER_SEQUENCE = 2 ** 31 - 1;
+
+function makeLedgerNotFoundError(sequence) {
+  return new StellarKitError(
+    `Ledger ${sequence} was not found.`,
+    404,
+    "LedgerNotFound",
+    undefined,
+    "The ledger may not have closed yet, or may be older than this Horizon server's history.",
+  );
+}
+
+function mapLedgerTransaction(tx) {
+  return {
+    hash: tx.hash,
+    sourceAccount: tx.source_account,
+    feeAccount: tx.fee_account || tx.source_account,
+    operationCount: tx.operation_count,
+    feeChargedStroops: Number(tx.fee_charged),
+    successful: tx.successful,
+    createdAt: toISOTimestamp(tx.created_at),
+    memoType: tx.memo_type,
+    memo: tx.memo ?? null,
+  };
+}
+
+/**
+ * GET /network/ledgers/:sequence/transactions
+ * Lists the transactions included in one closed ledger.
+ *
+ * Query params:
+ *   - limit (1–200, default 20), order (asc|desc, default desc), cursor or page
+ *   - includeFailed ("true" to include failed transactions, default false)
+ *   - fresh ("true" bypasses the cache)
+ *
+ * Errors:
+ *   400 — sequence is not a positive integer, or pagination is invalid
+ *   404 — LedgerNotFound: the ledger is in the future or unknown to Horizon
+ */
+router.get("/ledgers/:sequence/transactions", async (req, res, next) => {
+  const { sequence: rawSequence } = req.params;
+  try {
+    if (!/^\d+$/.test(rawSequence) || Number(rawSequence) < 1) {
+      const err = new Error("Ledger sequence must be a positive integer.");
+      err.isValidation = true;
+      err.field = "sequence";
+      err.receivedValue = rawSequence.slice(0, 50);
+      err.expectedFormat = "positive integer";
+      throw err;
+    }
+
+    const { limit, order, cursor, page } = parsePaginationParams(req.query, 200);
+    const sequence = Number(rawSequence);
+    if (sequence > MAX_LEDGER_SEQUENCE) throw makeLedgerNotFoundError(rawSequence.slice(0, 50));
+
+    const includeFailed = String(req.query.includeFailed).toLowerCase() === "true";
+    const cacheKey = buildCacheKey(
+      { query: { limit, order, cursor, page, includeFailed } },
+      {
+        namespace: `ledger-transactions:${sequence}`,
+        allowedParams: ["limit", "order", "cursor", "page", "includeFailed"],
+      },
+    );
+
+    if (!isFresh(req)) {
+      const cached = cacheService.get(cacheKey);
+      if (cached) {
+        res.set("X-Cache", "HIT");
+        return success(res, cached.data, { meta: cached.meta });
+      }
+    }
+
+    const buildQuery = (count, from) => {
+      const query = server
+        .transactions()
+        .forLedger(sequence)
+        .includeFailed(includeFailed)
+        .limit(count)
+        .order(order);
+      return from ? query.cursor(from) : query;
+    };
+
+    const records = await withHorizonTiming(req, async () => {
+      const startCursor = page
+        ? await resolveCursorForPage(buildQuery, page, limit, order)
+        : cursor;
+      const response = await buildQuery(limit, startCursor).call();
+      const found = response.records || [];
+      // An empty page is valid for a closed ledger, but must not hide (or cache)
+      // one that does not exist yet.
+      if (found.length === 0) await server.ledgers().ledger(sequence).call();
+      return found;
+    });
+
+    const hasMore = records.length === limit;
+    const data = { items: records.map(mapLedgerTransaction) };
+    const meta = {
+      count: records.length,
+      limit,
+      order,
+      nextCursor: hasMore ? records[records.length - 1].paging_token : null,
+      hasMore,
+    };
+
+    cacheService.set(cacheKey, { data, meta }, cacheTTL.ledgerTransactions);
+    res.set("X-Cache", "MISS");
+    return success(res, data, { meta });
+  } catch (err) {
+    if (err && err.response && err.response.status === 404) {
+      return next(makeLedgerNotFoundError(rawSequence));
+    }
+    return next(err);
   }
 });
 

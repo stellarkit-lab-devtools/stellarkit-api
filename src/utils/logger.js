@@ -9,7 +9,7 @@
  *   - Body / object fields: any property named `secret` or `key`
  */
 
-const pino = require("pino");
+const pino = /** @type {typeof import("pino").default} */ (/** @type {unknown} */ (require("pino")));
 const redactSeeds = require("./redactSeeds");
 
 const LOG_LEVEL = process.env.LOG_LEVEL || "info";

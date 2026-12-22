@@ -15,6 +15,10 @@
     "message": "El recurso solicitado no se encontró.",
     "suggestion": "Verifique que el identificador sea correcto y exista en la red."
   },
+  "AccountNotAllowed": {
+    "message": "Esta instancia de la API no atiende esta cuenta.",
+    "suggestion": "Pida al operador de esta instancia que añada la cuenta a su lista de permitidos."
+  },
   "AccountNotFound": {
     "message": "Cuenta no encontrada en la red Stellar.",
     "suggestion": "Verifique que la dirección de la cuenta sea correcta y que haya sido financiada."

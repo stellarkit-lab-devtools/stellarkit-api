@@ -110,6 +110,7 @@ This project is ideal for:
 | GET | `/network-status` | Latest ledger, fees, and protocol info | `fresh` |
 | GET | `/network-status/:sequence` | Normalized data for one closed ledger (cached for one hour) | `sequence` |
 | GET | `/network/ledger-timing` | Analyze ledger close time consistency | — |
+| GET | `/network/ledgers/:sequence/transactions` | Transactions in one closed ledger (cached for one hour) | `limit`, `order`, `cursor`, `includeFailed`, `fresh` |
 | GET | `/network/validators` | Current validator list grouped by organisation | `fresh` |
 | GET | `/network/validator-quorum` | Current quorum health status | `fresh` |
 | GET | `/network/base-fee` | Current network base fee in stroops and XLM | `fresh` |

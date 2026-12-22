@@ -51,7 +51,7 @@ function addUpstreamDuration(ms) {
 /**
  * Run a callback inside a fresh timing context (used by the middleware).
  *
- * @param {Function} fn - Synchronous or async callback.
+ * @param {() => any} fn - Synchronous or async callback.
  * @returns The return value of fn.
  */
 function runWithTimingContext(fn) {

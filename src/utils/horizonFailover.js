@@ -46,6 +46,7 @@ function safeError(error, urls) {
     );
     return value;
   };
+  /** @type {import("./errors").ApiError} */
   const result = new Error(clean(error.message || "Horizon request failed."));
   result.code = error.code;
   result.status = error.status;
@@ -77,6 +78,7 @@ function createHorizonFailover({ urls, createServer, stickyMs = 60000, now = Dat
       }
     }
     if (isHorizonTimeoutError(lastError)) throw makeHorizonTimeoutError();
+    /** @type {StellarKitError & { status?: number }} */
     const error = new StellarKitError("Stellar Horizon is unavailable. Please try again.", 503, "UpstreamUnavailable");
     error.status = 503;
     throw error;
@@ -97,7 +99,7 @@ function createHorizonFailover({ urls, createServer, stickyMs = 60000, now = Dat
         if (property === "then") return undefined;
         const value = object[property];
         if (typeof value !== "function") return value;
-        if (!steps.length && asyncMethods.has(property)) {
+        if (!steps.length && asyncMethods.has(/** @type {string} */ (property))) {
           return (...args) => run((client) => client[property](...args));
         }
         return (...args) => {
