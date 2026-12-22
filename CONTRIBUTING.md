@@ -14,6 +14,7 @@ Thank you for your interest in contributing! StellarKit API participates in the 
 - [🚫 What Not to Commit](#-what-not-to-commit)
 - [✅ PR Checklist](#pr-checklist)
 - [🧩 Code Patterns](#-code-patterns)
+- [🛣️ Route Naming Conventions](#️-route-naming-conventions)
 - [🧱 Code Style](#-code-style)
 - [🔍 Linting](#-linting)
 - [💬 Questions?](#-questions)
@@ -142,6 +143,30 @@ Most review feedback on new endpoints comes from the same five patterns. The **[
 Read it before you add an endpoint.
 
 ---
+
+## 🛣️ Route Naming Conventions
+
+New routes must follow these rules (enforced by `tests/route-naming-conventions.test.js`):
+
+- **Static segments:** lowercase kebab-case only (`/order-book-depth`, not `/orderBookDepth` or `/order_book_depth`).
+- **No trailing slashes:** register `/resource`, not `/resource/`.
+- **No duplicate registrations:** do not register the same HTTP method and full path twice (including via duplicate `app.use` mounts).
+- **Parameter names:** use names from the documented set below rather than inventing synonyms (`:sellAsset`, `:baseAsset` and `:sourceAsset` all describe similar concepts — keep the name consistent with its route group).
+
+| Scope | Allowed parameter names |
+| ----- | ----------------------- |
+| All routes | `:id`, `:hash`, `:code`, `:issuer`, `:sequence`, `:poolId` |
+| `/dex/*` asset-pair routes | `:assetCode`, `:assetIssuer`, `:sellAsset`, `:buyAsset`, `:baseAsset`, `:counterAsset`, `:destAsset`, `:sourceAsset`, `:offerId`, `:shares` |
+| `/account/*` | `:accountId`, `:assetCode`, `:assetIssuer` |
+| `/claimable-balances/*` | `:accountId`, `:address` |
+| `/utils/*` | `:accountId` |
+| `/stellar-toml/*` | `:domain` |
+| `/webhooks/*` | `:webhookId` |
+
+Existing violations are tracked in an allow-list with comments in
+`tests/route-naming-conventions.test.js`. The test asserts the exact set of
+violations so the list can only shrink — fixing a violation requires removing
+its allow-list entry.
 
 ## 🧱 Code Style
 

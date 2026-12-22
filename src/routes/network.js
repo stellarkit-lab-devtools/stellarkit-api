@@ -938,7 +938,7 @@ const OPERATION_STATS_MAX_SAMPLE = 5000;
 const OPERATION_STATS_PAGE_SIZE = 200;
 
 // Soroban operation types that count toward soroban share
-const SOROBAN_OPERATION_TYPES = [
+const SOROBAN_OPERATION_TYPES_LIST = [
   "invoke_host_function",
   "extend_footprint_ttl",
   "restore_footprint",
@@ -1058,7 +1058,7 @@ router.get("/operation-stats", async (req, res, next) => {
       const percent = totalOperations > 0 ? parseFloat(((count / totalOperations) * 100).toFixed(2)) : 0;
       byType.push({ type, count, percent });
 
-      if (SOROBAN_OPERATION_TYPES.includes(type)) {
+      if (SOROBAN_OPERATION_TYPES_LIST.includes(type)) {
         sorobanCount += count;
       }
     }

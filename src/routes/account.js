@@ -51,7 +51,6 @@ const { parsePaginationParams } = require("../utils/pagination");
 const { selectFields } = require("../utils/selectFields");
 const { cacheKey: buildCacheKey, isFresh } = require("../utils/cacheKey");
 const { formatLedgerSequence } = require("../utils/formatLedgerSequence");
-const { normalizeEffect } = require("../utils/effectNormalizer");
 
 
 const axios = require("axios");
