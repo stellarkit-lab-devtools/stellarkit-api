@@ -20,6 +20,7 @@ const cacheTTL = require("../config/cacheConfig");
 const { normalizeAsset, normalizeAssetFromString } = require("../utils/asset");
 const { fetchNormalisedToml } = require("../utils/tomlResolver");
 const { isNativeAsset } = require("../utils/assetHelpers");
+const { escapeCsvCell } = require("../utils/csv");
 router.use(normalizeAssetCode);
 
 const DEFAULT_ASSET_HOLDERS_CACHE_TTL_MS = 30000;
@@ -224,6 +225,313 @@ router.get(
     }
   },
 );
+
+/* ── Holder snapshot export (issue #1391) ────────────────────────────────── */
+
+/** Horizon page size used while walking the full holder list. */
+const SNAPSHOT_PAGE_SIZE = 200;
+
+/** Default cap on exported rows (SNAPSHOT_MAX_ROWS overrides at runtime). */
+const SNAPSHOT_DEFAULT_MAX_ROWS = 100000;
+
+/** Default concurrent snapshot exports per client IP. */
+const SNAPSHOT_DEFAULT_MAX_CONCURRENT_PER_IP = 1;
+
+/** In-flight snapshot exports keyed by client IP. */
+const snapshotInFlightByIp = new Map();
+
+function parseSnapshotPositiveInt(rawValue, fallback) {
+  const parsed = Number.parseInt(rawValue, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function getSnapshotMaxRows() {
+  return parseSnapshotPositiveInt(
+    process.env.SNAPSHOT_MAX_ROWS,
+    SNAPSHOT_DEFAULT_MAX_ROWS,
+  );
+}
+
+function getSnapshotMaxConcurrentPerIp() {
+  return parseSnapshotPositiveInt(
+    process.env.SNAPSHOT_MAX_CONCURRENT_PER_IP,
+    SNAPSHOT_DEFAULT_MAX_CONCURRENT_PER_IP,
+  );
+}
+
+function parseSnapshotExportFormat(rawValue) {
+  if (rawValue === undefined) return "ndjson";
+  const format = String(rawValue).toLowerCase();
+  if (format !== "ndjson" && format !== "csv") {
+    const err = new Error(
+      "Query parameter 'format' must be 'ndjson' or 'csv'.",
+    );
+    err.isValidation = true;
+    err.status = 400;
+    err.field = "format";
+    err.receivedValue = String(rawValue).slice(0, 50);
+    err.expectedFormat = "ndjson or csv";
+    throw err;
+  }
+  return format;
+}
+
+function acquireSnapshotSlot(ip, maxConcurrent) {
+  const inFlight = snapshotInFlightByIp.get(ip) || 0;
+  if (inFlight >= maxConcurrent) return false;
+  snapshotInFlightByIp.set(ip, inFlight + 1);
+  return true;
+}
+
+function releaseSnapshotSlot(ip) {
+  const inFlight = snapshotInFlightByIp.get(ip) || 0;
+  if (inFlight <= 1) snapshotInFlightByIp.delete(ip);
+  else snapshotInFlightByIp.set(ip, inFlight - 1);
+}
+
+function formatSnapshotHolder(account, assetCode, issuer) {
+  const balance = findAssetBalance(account, assetCode, issuer);
+  return {
+    address: account.id || account.account_id,
+    balance: toSevenDecimalString(balance ? balance.balance : "0.0000000"),
+    isAuthorized: Boolean(balance && balance.is_authorized),
+  };
+}
+
+/**
+ * Writes one export chunk, honouring Node stream backpressure: when the
+ * socket's buffer is full the promise only resolves once "drain" fires (or
+ * the response closes, so a disconnect can never wedge the export loop).
+ */
+function writeSnapshotChunk(res, chunk) {
+  return new Promise((resolve) => {
+    if (res.destroyed || res.writableEnded) return resolve();
+    const finish = () => {
+      res.removeListener("drain", finish);
+      res.removeListener("close", finish);
+      resolve();
+    };
+    res.once("close", finish);
+    if (res.write(chunk)) {
+      res.removeListener("close", finish);
+      return resolve();
+    }
+    res.once("drain", finish);
+  });
+}
+
+function snapshotCsvLine(row) {
+  return [row.address, row.balance, row.isAuthorized ? "true" : "false"]
+    .map(escapeCsvCell)
+    .join(",");
+}
+
+/**
+ * GET /asset/:code/:issuer/holders/snapshot
+ *
+ * Streams every holder of an asset as NDJSON (default) or CSV for airdrop and
+ * governance snapshots. The issuer's own trustline is excluded, balances are
+ * emitted as seven-decimal strings and each row carries `isAuthorized`.
+ *
+ * Query params:
+ *   format     (ndjson|csv, default: ndjson) — output format.
+ *   minBalance (non-negative decimal) — drop holders below this balance.
+ *   cursor     (paging token) — resume an export truncated at SNAPSHOT_MAX_ROWS.
+ *
+ * Behaviour:
+ *   - Holder pages of 200 are fetched lazily, one at a time, and the loop
+ *     stops as soon as the client disconnects.
+ *   - Writes apply stream backpressure instead of buffering the whole export.
+ *   - SNAPSHOT_MAX_ROWS (default 100000) caps the export; a truncated NDJSON
+ *     export ends with a {"_meta":…} line carrying the resume cursor, and a
+ *     truncated CSV export reports it in the X-Next-Cursor header.
+ *   - CSV cells follow RFC 4180 and neutralise leading =, +, - and @.
+ *   - SNAPSHOT_MAX_CONCURRENT_PER_IP (default 1) bounds concurrent exports.
+ *   - Responses are never cached (Cache-Control: no-store).
+ *
+ * @example
+ * GET /asset/USDC/GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/holders/snapshot?format=csv&minBalance=10
+ */
+router.get(
+  "/:code/:issuer/holders/snapshot",
+  assetHoldersRateLimiter,
+  async (req, res, next) => {
+    const clientKey = req.ip || "unknown";
+    let slotHeld = false;
+    let clientGone = false;
+
+    req.on("close", () => {
+      clientGone = true;
+    });
+
+    const releaseSlot = () => {
+      if (!slotHeld) return;
+      slotHeld = false;
+      releaseSnapshotSlot(clientKey);
+    };
+    res.on("close", releaseSlot);
+    res.on("finish", releaseSlot);
+
+    try {
+      const { code, issuer } = req.params;
+      validateAsset(code, issuer);
+
+      const assetCode = code.toUpperCase();
+      const format = parseSnapshotExportFormat(req.query.format);
+      const minBalance = parseNonNegativeDecimalQueryParam(
+        req.query.minBalance,
+        "minBalance",
+      );
+      const maxRows = getSnapshotMaxRows();
+
+      const maxConcurrent = getSnapshotMaxConcurrentPerIp();
+      if (!acquireSnapshotSlot(clientKey, maxConcurrent)) {
+        res.set("Retry-After", "1");
+        return res.status(429).json({
+          success: false,
+          error: {
+            type: "SnapshotConcurrencyLimit",
+            message: `Only ${maxConcurrent} concurrent holder snapshot export(s) are allowed per client.`,
+            retryAfter: 1,
+          },
+        });
+      }
+      slotHeld = true;
+
+      const asset = new Asset(assetCode, issuer);
+      const fetchPage = (cursor) => {
+        let query = server
+          .accounts()
+          .forAsset(asset)
+          .limit(SNAPSHOT_PAGE_SIZE)
+          .order("desc");
+        if (cursor) query = query.cursor(cursor);
+        return query.call();
+      };
+
+      const collectPageRows = (records) => {
+        const rows = [];
+        for (const record of records || []) {
+          const row = formatSnapshotHolder(record, assetCode, issuer);
+          if (row.address === issuer) continue;
+          if (minBalance !== null && Number(row.balance) < minBalance) continue;
+          rows.push(row);
+        }
+        return rows;
+      };
+
+      const describePage = (records) => {
+        const lastRecord = (records || [])[records ? records.length - 1 : -1];
+        return {
+          cursor: lastRecord ? lastRecord.paging_token : null,
+          full: (records || []).length === SNAPSHOT_PAGE_SIZE,
+        };
+      };
+
+      // The first page is fetched before headers are written so upstream
+      // failures still surface as ordinary JSON errors.
+      let page = await fetchPage(null);
+
+      const headers = {
+        "Content-Type":
+          format === "csv"
+            ? "text/csv; charset=utf-8"
+            : "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Content-Disposition": `attachment; filename="holders-${assetCode}.${format}"`,
+        "X-Accel-Buffering": "no",
+      };
+
+      if (format === "csv") {
+        // CSV headers must be final before the body starts, so rows are
+        // collected until either the holder list is exhausted or the row cap
+        // is reached; only then are head and rows written with backpressure.
+        const rows = [];
+        let truncated = false;
+        let nextCursor = null;
+
+        while (page && !clientGone) {
+          const records = page.records || [];
+          for (const row of collectPageRows(records)) {
+            if (rows.length >= maxRows) break;
+            rows.push(row);
+          }
+          const { cursor: pageCursor, full } = describePage(records);
+          if (clientGone) break;
+          if (rows.length >= maxRows) {
+            if (full && pageCursor) {
+              truncated = true;
+              nextCursor = pageCursor;
+            }
+            break;
+          }
+          if (!full || !pageCursor) break;
+          page = await fetchPage(pageCursor);
+        }
+
+        if (truncated) headers["X-Next-Cursor"] = nextCursor;
+        res.writeHead(200, headers);
+        await writeSnapshotChunk(res, "address,balance,isAuthorized\r\n");
+        for (const row of rows) {
+          if (clientGone) break;
+          await writeSnapshotChunk(res, `${snapshotCsvLine(row)}\r\n`);
+        }
+        return res.end();
+      }
+
+      // NDJSON streams one page at a time so upstream fetching stays lazy and
+      // stops the moment the client goes away.
+      res.writeHead(200, headers);
+      let exportedRows = 0;
+      let truncated = false;
+      let nextCursor = null;
+
+      while (page && !clientGone) {
+        const records = page.records || [];
+        for (const record of records) {
+          if (clientGone) break;
+          if (exportedRows >= maxRows) break;
+          const row = formatSnapshotHolder(record, assetCode, issuer);
+          if (row.address === issuer) continue;
+          if (minBalance !== null && Number(row.balance) < minBalance) continue;
+          await writeSnapshotChunk(res, `${JSON.stringify(row)}\n`);
+          exportedRows += 1;
+        }
+        if (clientGone) return res.end();
+
+        const { cursor: pageCursor, full } = describePage(records);
+        if (exportedRows >= maxRows) {
+          if (full && pageCursor) {
+            truncated = true;
+            nextCursor = pageCursor;
+          }
+          break;
+        }
+        if (!full || !pageCursor) break;
+        page = await fetchPage(pageCursor);
+      }
+
+      if (truncated) {
+        await writeSnapshotChunk(
+          res,
+          `${JSON.stringify({
+            _meta: { truncated: true, nextCursor, rowsExported: exportedRows, maxRows },
+          })}\n`,
+        );
+      }
+      return res.end();
+    } catch (err) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      next(err);
+    } finally {
+      releaseSlot();
+    }
+  },
+);
+
 
 /**
  * GET /asset/:code/:issuer

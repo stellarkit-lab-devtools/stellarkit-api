@@ -563,6 +563,365 @@ router.get("/contract/:id/storage", async (req, res, next) => {
   }
 });
 
+/* ── Single storage entry lookup (issue #1393) ──────────────────────────── */
+
+/** key types accepted by /soroban/contract/:id/storage/entry. */
+const STORAGE_KEY_TYPES = new Set([
+  "symbol", "string", "u32", "i32", "u64", "i64", "u128", "i128",
+  "bool", "address", "bytes",
+]);
+
+const STORAGE_DURABILITIES = ["persistent", "temporary", "instance"];
+
+function makeStorageEntryValidationError(message, field, receivedValue, expectedFormat) {
+  const err = new Error(message);
+  err.isValidation = true;
+  err.status = 400;
+  err.field = field;
+  err.receivedValue = receivedValue !== undefined ? String(receivedValue).slice(0, 50) : undefined;
+  err.expectedFormat = expectedFormat;
+  return err;
+}
+
+function makeStorageEntryNotFoundError(contractId, keyType, durability) {
+  const keyDescription = durability === "instance"
+    ? "the contract instance"
+    : `its ${keyType} storage key`;
+  return new StellarKitError(
+    `No ${durability} storage entry was found for ${keyDescription} of contract ${contractId} on the Stellar ${NETWORK} network.`,
+    404,
+    "StorageEntryNotFound",
+    null,
+    "Verify the contract ID, key, keyType and durability. A temporary entry may also have been evicted after its TTL expired."
+  );
+}
+
+/**
+ * Parses a decimal integer string into a BigInt within [min, max].
+ * Throws a structured 400 for anything else.
+ */
+function parseStorageEntryBigInt(rawValue, { signed, min, max }) {
+  const text = String(rawValue).trim();
+  const pattern = signed ? /^-?\d+$/ : /^\d+$/;
+  if (!pattern.test(text)) {
+    throw makeStorageEntryValidationError(
+      `Query parameter 'key' is not a valid ${signed ? "signed" : "unsigned"} integer for this keyType.`,
+      "key",
+      rawValue,
+      signed ? "signed decimal integer" : "unsigned decimal integer"
+    );
+  }
+  const value = BigInt(text);
+  if (value < min || value > max) {
+    throw makeStorageEntryValidationError(
+      `Query parameter 'key' is out of range for this keyType.`,
+      "key",
+      rawValue,
+      `${min} … ${max}`
+    );
+  }
+  return value;
+}
+
+/** Builds the ScVal ledger key addressed by ?keyType= and ?key=. */
+function buildStorageEntryKeyScVal(keyType, rawKey) {
+  const key = String(rawKey);
+
+  switch (keyType) {
+    case "symbol": {
+      if (!key) {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' must not be empty for keyType symbol.",
+          "key",
+          rawKey,
+          "non-empty symbol, e.g. counter"
+        );
+      }
+      return xdr.ScVal.scvSymbol(Buffer.from(key, "utf8"));
+    }
+    case "string":
+      return xdr.ScVal.scvString(key);
+    case "u32": {
+      const value = parseStorageEntryBigInt(key, { signed: false, min: 0n, max: 4294967295n });
+      return xdr.ScVal.scvU32(Number(value));
+    }
+    case "i32": {
+      const value = parseStorageEntryBigInt(key, { signed: true, min: -2147483648n, max: 2147483647n });
+      return xdr.ScVal.scvI32(Number(value));
+    }
+    case "u64": {
+      const value = parseStorageEntryBigInt(key, { signed: false, min: 0n, max: 18446744073709551615n });
+      return xdr.ScVal.scvU64(new xdr.Uint64(value));
+    }
+    case "i64": {
+      const value = parseStorageEntryBigInt(key, { signed: true, min: -9223372036854775808n, max: 9223372036854775807n });
+      return xdr.ScVal.scvI64(new xdr.Int64(value));
+    }
+    case "u128": {
+      const value = parseStorageEntryBigInt(key, { signed: false, min: 0n, max: 340282366920938463463374607431768211455n });
+      try {
+        return nativeToScVal(value, { type: "u128" });
+      } catch (err) {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' could not be encoded as a u128 storage key.",
+          "key",
+          rawKey,
+          "unsigned decimal integer up to 2^128 - 1"
+        );
+      }
+    }
+    case "i128": {
+      const value = parseStorageEntryBigInt(key, { signed: true, min: -170141183460469231731687303715884105728n, max: 170141183460469231731687303715884105727n });
+      try {
+        return nativeToScVal(value, { type: "i128" });
+      } catch (err) {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' could not be encoded as an i128 storage key.",
+          "key",
+          rawKey,
+          "signed decimal integer within ±2^127"
+        );
+      }
+    }
+    case "bool": {
+      if (key !== "true" && key !== "false") {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' must be 'true' or 'false' for keyType bool.",
+          "key",
+          rawKey,
+          "true or false"
+        );
+      }
+      return xdr.ScVal.scvBool(key === "true");
+    }
+    case "address": {
+      const validAddress =
+        (key.startsWith("G") && StrKey.isValidEd25519PublicKey(key)) ||
+        (key.startsWith("C") && StrKey.isValidContract(key));
+      if (!validAddress) {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' is not a valid Stellar address for keyType address.",
+          "key",
+          rawKey,
+          "G... account address or C... contract address"
+        );
+      }
+      try {
+        return nativeToScVal(key, { type: "address" });
+      } catch (err) {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' could not be encoded as an address storage key.",
+          "key",
+          rawKey,
+          "G... account address or C... contract address"
+        );
+      }
+    }
+    case "bytes": {
+      if (!/^[0-9a-fA-F]+$/.test(key) || key.length % 2 !== 0) {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' must be an even-length hex string for keyType bytes.",
+          "key",
+          rawKey,
+          "hex string, e.g. deadbeef"
+        );
+      }
+      return xdr.ScVal.scvBytes(Buffer.from(key, "hex"));
+    }
+    default:
+      throw makeStorageEntryValidationError(
+        `Unknown keyType "${keyType}".`,
+        "keyType",
+        keyType,
+        [...STORAGE_KEY_TYPES].join(", ")
+      );
+  }
+}
+
+/** Normalises an RPC ledger-entry value into an xdr.LedgerEntryData. */
+function normalizeLedgerEntryData(rawVal) {
+  if (typeof rawVal === "string") {
+    return xdr.LedgerEntryData.fromXDR(rawVal, "base64");
+  }
+  return rawVal;
+}
+
+/**
+ * GET /soroban/contract/:id/storage/entry
+ *
+ * Reads one persistent, temporary or instance storage entry of a Soroban
+ * contract by building its ledger key from ?keyType=, ?key= and
+ * ?durability= (default persistent) and looking it up through the RPC.
+ *
+ * Path param:
+ *   - id: Soroban contract address (C... address, 56 chars)
+ *
+ * Query params:
+ *   - keyType   (symbol|string|u32|i32|u64|i64|u128|i128|bool|address|bytes)
+ *               — how to interpret ?key=. Required unless durability=instance.
+ *   - key       — the storage key, formatted for the chosen keyType.
+ *   - durability (persistent|temporary|instance, default: persistent)
+ *   - fresh     ("true") — bypass the cache and force a live RPC fetch.
+ *
+ * Response shape:
+ *   {
+ *     success: true,
+ *     data: {
+ *       key:                <decoded native key | null for instance>,
+ *       value:              <decoded native value; BigInt → string, bytes → hex>,
+ *       durability:         "persistent" | "temporary" | "instance",
+ *       lastModifiedLedger: number | null,
+ *       expiryLedger:       number | null,
+ *       isExpired:          boolean
+ *     }
+ *   }
+ *
+ * Errors:
+ *   400 — invalid contract ID, unknown keyType, invalid key for its type,
+ *         or an unknown durability
+ *   404 — no matching storage entry (including evicted temporary entries)
+ *   500 — Soroban RPC not configured
+ *
+ * Cached for 15 seconds by default (CACHE_TTL_CONTRACT_STORAGE_ENTRY_MS).
+ *
+ * @example
+ * GET /soroban/contract/CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD2/storage/entry?keyType=symbol&key=counter
+ * GET /soroban/contract/CCJZ5DGASBWQXR5MPFCJXMBI333XE5U3FSJTNQU7RIKE3P5GN2K2WYD2/storage/entry?keyType=bytes&key=deadbeef&durability=temporary
+ */
+router.get("/contract/:id/storage/entry", async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    validateContractId(id);
+
+    const durability =
+      req.query.durability === undefined || req.query.durability === ""
+        ? "persistent"
+        : String(req.query.durability);
+    if (!STORAGE_DURABILITIES.includes(durability)) {
+      throw makeStorageEntryValidationError(
+        `Unknown durability "${durability}".`,
+        "durability",
+        req.query.durability,
+        "persistent, temporary or instance"
+      );
+    }
+
+    let keyType = null;
+    if (durability !== "instance") {
+      keyType =
+        req.query.keyType === undefined || req.query.keyType === ""
+          ? null
+          : String(req.query.keyType);
+      if (!keyType) {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'keyType' is required unless durability=instance.",
+          "keyType",
+          req.query.keyType,
+          [...STORAGE_KEY_TYPES].join(", ")
+        );
+      }
+      if (!STORAGE_KEY_TYPES.has(keyType)) {
+        throw makeStorageEntryValidationError(
+          `Unknown keyType "${keyType}".`,
+          "keyType",
+          keyType,
+          [...STORAGE_KEY_TYPES].join(", ")
+        );
+      }
+      if (req.query.key === undefined || String(req.query.key) === "") {
+        throw makeStorageEntryValidationError(
+          "Query parameter 'key' is required for the requested keyType.",
+          "key",
+          req.query.key,
+          "value formatted for the requested keyType"
+        );
+      }
+    }
+
+    const cacheKey = `contract-storage-entry:${id}:${keyType || "instance"}:${req.query.key ?? ""}:${durability}`;
+    const fresh = req.query.fresh === true || req.query.fresh === "true";
+
+    if (!fresh) {
+      const cached = cacheService.get(cacheKey);
+      if (cached) {
+        res.set("X-Cache", "HIT");
+        return success(res, cached);
+      }
+    }
+
+    const rpcServer = requireSorobanServer();
+
+    const contractAddress = new Contract(id).address().toScAddress();
+    const keyScVal =
+      durability === "instance"
+        ? xdr.ScVal.scvLedgerKeyContractInstance()
+        : buildStorageEntryKeyScVal(keyType, req.query.key);
+    const durabilityXdr =
+      durability === "temporary"
+        ? xdr.ContractDataDurability.temporary()
+        : xdr.ContractDataDurability.persistent();
+
+    const ledgerKey = xdr.LedgerKey.contractData(
+      new xdr.LedgerKeyContractData({
+        contract: contractAddress,
+        key: keyScVal,
+        durability: durabilityXdr,
+      })
+    );
+
+    let response;
+    try {
+      response = await rpcServer.getLedgerEntries([ledgerKey]);
+    } catch (err) {
+      if (err && /not found/i.test(err.message)) {
+        throw makeStorageEntryNotFoundError(id, keyType, durability);
+      }
+      throw err;
+    }
+
+    const entry = response && response.entries && response.entries[0];
+    if (!entry) {
+      throw makeStorageEntryNotFoundError(id, keyType, durability);
+    }
+
+    const contractData = normalizeLedgerEntryData(entry.val).contractData();
+    const { value: decodedValue } = decodeScVal(contractData.val());
+    const keyDisplay =
+      durability === "instance" ? null : decodeScVal(keyScVal).value;
+
+    const lastModifiedLedger = entry.lastModifiedLedgerSeq ?? null;
+    const expiryLedger = entry.liveUntilLedgerSeq ?? null;
+
+    let currentLedger = null;
+    try {
+      currentLedger = (await rpcServer.getLatestLedger()).sequence;
+    } catch (err) {
+      currentLedger = null;
+    }
+
+    const isExpired =
+      expiryLedger !== null &&
+      currentLedger !== null &&
+      currentLedger >= expiryLedger;
+
+    const data = {
+      key: keyDisplay,
+      value: decodedValue,
+      durability,
+      lastModifiedLedger,
+      expiryLedger,
+      isExpired,
+    };
+
+    cacheService.set(cacheKey, data, cacheTTL.contractStorageEntry);
+    res.set("X-Cache", "MISS");
+    return success(res, data);
+  } catch (err) {
+    next(err);
+  }
+});
+
+
 /**
  * GET /soroban/contract/:id/storage/snapshot
  *

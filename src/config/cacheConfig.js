@@ -20,6 +20,9 @@
  *   CACHE_TTL_BALANCES_BY_SPONSOR_MS — /claimable-balances/by-sponsor (default: 30 000 ms)
  *   CACHE_TTL_FREEZE_CHECK_MS   — /account/:id/freeze-status     (default: 30 000 ms)
  *   CACHE_TTL_SIGNING_KEYS_MS   — /account/:id/signing-keys      (default: 20 000 ms)
+ *   CACHE_TTL_CONTRACT_STORAGE_MS  — /soroban/contract/:id/storage (default: 15 000 ms)
+ *   CACHE_TTL_CONTRACT_STORAGE_ENTRY_MS — /soroban/contract/:id/storage/entry (default: 15 000 ms)
+ *   CACHE_TTL_CONTRACT_FUNCTIONS_MS — /soroban/contract/:id/functions (default: 60 000 ms)
  *   CACHE_TTL_SOROBAN_STATS_MS  — /network/soroban-stats         (default: 60 000 ms)
  *   CACHE_TTL_PAYMENTS_MS       — /account/:id/payments          (default: CACHE_TTL_MS / 5 000 ms)
  *   CACHE_TTL_ACCOUNT_TRANSACTIONS_MS — /account/:id/transactions (default: CACHE_TTL_MS / 5 000 ms)
@@ -201,6 +204,12 @@ const cacheTTL = {
   contractFunctions: msToSeconds(
     process.env.CACHE_TTL_CONTRACT_FUNCTIONS_MS,
     60000
+  ),
+
+  /** /soroban/contract/:id/storage/entry — single storage entry lookup */
+  contractStorageEntry: msToSeconds(
+    process.env.CACHE_TTL_CONTRACT_STORAGE_ENTRY_MS,
+    15000
   ),
 
   /** /soroban/transactions/:hash — transaction results are immutable once finalized */

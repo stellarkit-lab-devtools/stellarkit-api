@@ -160,6 +160,7 @@ Este proyecto es ideal para:
 | ------ | ---- | ----------- | ---------------------- |
 | GET | `/asset/:code/:issuer` | Metadatos y estadísticas del activo | `fresh` |
 | GET | `/asset/:code/:issuer/holders` | Cuentas que tienen un activo, paginadas | `limit`, `order`, `cursor` |
+| GET | `/asset/:code/:issuer/holders/snapshot` | Exporta todos los titulares de un activo en NDJSON o CSV (emisor excluido, balances de siete decimales) | `format`, `minBalance`, `cursor` |
 | GET | `/asset/:code/:issuer/distribution` | Concentración de titulares y coeficiente de Gini | — |
 | GET | `/asset/:code/:issuer/supply` | Desglose de suministro total, circulante y bloqueado | — |
 | GET | `/asset/:code/:issuer/verify` | Verificar emisor mediante flags, home_domain y stellar.toml | — |
@@ -239,6 +240,10 @@ Soroban es la plataforma de contratos inteligentes de Stellar para ejecutar cont
 Un contrato Soroban se referencia mediante un **ID de contrato**, que es la dirección utilizada para invocar el contrato después de su despliegue. El **hash WASM** del contrato es el resumen del binario del contrato compilado e identifica de forma única el código del contrato almacenado y ejecutado en la red.
 
 StellarKit API admite la inspección de contratos Soroban a través de tres endpoints: `GET /soroban/contract/:id` busca los detalles del contrato por ID de contrato, incluyendo el hash WASM asociado y los metadatos del ledger, `GET /soroban/contract/:id/storage` devuelve las entradas de almacenamiento de instancia del contrato, y `GET /soroban/contract/:id/functions` devuelve los nombres de funciones exportadas, tipos de parámetros y tipos de retorno analizados desde el ABI del contrato. Juntos facilitan la combinación de flujos de trabajo tradicionales de cuentas Stellar con interacciones de contratos Soroban.
+
+| Método | Ruta | Descripción | Parámetros de consulta |
+| ------ | ---- | ----------- | ------------ |
+| GET | `/soroban/contract/:id/storage/entry` | Lee una entrada de almacenamiento persistente, temporal o de instancia por clave | `keyType`, `key`, `durability`, `fresh` |
 
 Consulta [docs/soroban.md](docs/soroban.md) para un recorrido completo con ejemplos curl y respuestas de muestra.
 
