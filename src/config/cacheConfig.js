@@ -254,10 +254,12 @@ const cacheTTL = {
     30000
   ),
 
-  /** /network/fee-bump-stats — samples up to 5,000 txs across recent ledgers, 30 s default */
-  feeBumpStats: msToSeconds(
-    process.env.CACHE_TTL_FEE_BUMP_STATS_MS,
-    30000
+  /** AccountNotFound (HTTP 404) negative cache — cached per address to avoid
+   *  repeated upstream calls for addresses that do not exist. Only definite
+   *  404 responses are cached; 429, 5xx, and timeouts are never cached. */
+  notFound: msToSeconds(
+    process.env.CACHE_TTL_NOT_FOUND_MS,
+    10000
   ),
 };
 
