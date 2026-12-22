@@ -211,6 +211,7 @@ Authorization checks use each operation's low, medium, or high threshold. `allow
 | GET | `/dex/imbalance/:sellAsset/:buyAsset` | Buy/sell pressure imbalance detection | — |
 | GET | `/dex/liquidity-concentration/:baseAsset/:counterAsset` | Percentage of bid and ask volume within 1%, 2% and 5% of the mid price (30 s cache) | `fresh` |
 | GET | `/dex/arbitrage/:assetCode/:assetIssuer` | Circular arbitrage path discovery | — |
+| GET | `/dex/arbitrage/triangular` | Informational three-leg arbitrage cycle scan | `base`, `assets`, `minProfit`, `fresh` |
 | GET | `/dex/top-markets` | Top markets ranked by recent trade activity | `limit` |
 | GET | `/dex/volume-leaders` | Top assets ranked by 24h trading volume against XLM (5 min cache) | `limit` (default 10, max 50) |
 | GET | `/dex/pool-share-value/:poolId/:shares` | Calculate the equivalent value of pool shares in both reserve assets | — |
