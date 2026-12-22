@@ -174,6 +174,9 @@ This project is ideal for:
 | GET | `/account/:id/largest-transactions` | Transactions that moved the most XLM, sorted by totalValueXLM descending | `direction` (`sent`\|`received`\|`both`, default `both`), `limit` (default 10, max 50) |
 | GET | `/account/:id/transactions/search` | Search transactions by memo content | `memo`, `memo_type`, `limit`, `cursor`, `order` |
 | POST | `/account/:id/multisig-plan` | Signer combinations for each threshold | Body: `availableSigners` |
+| POST | `/account/:id/authorization-check` | Check supplied signer weight against operation thresholds | Body: `signers` (public keys), `operations` (type and optional source/options) |
+
+Authorization checks use each operation's low, medium, or high threshold. `allow_trust`, `bump_sequence`, and `set_trust_line_flags` use low; `account_merge` uses high; other supported operations use medium. `set_options` operations that change a signer, master weight, or threshold require high. Omitted operation sources default to `:id`; a different source account is rejected. Duplicate public keys count once, unknown signer keys are returned as ignored, and zero thresholds still require one matched signer with non-zero weight. Secret keys and signatures are rejected and are never logged.
 
 ### Transactions
 
@@ -226,6 +229,7 @@ This project is ideal for:
 | Method | Path | Description | Query Params |
 | ------ | ---- | ----------- | ------------ |
 | GET | `/claimable-balances/:id/evaluate/:accountId` | Evaluate claimability for a specific account | — |
+| GET | `/claimable-balances/:id/eligibility` | Evaluate a claimant's supported predicate tree and return passed/failed branches | `claimant` (required), `at` (optional; defaults to now) |
 
 ### Streaming
 
@@ -245,6 +249,7 @@ This project is ideal for:
 
 | Method | Path | Description | Query Params |
 | ------ | ---- | ----------- | ------------ |
+| POST | `/tx/decode` | Decode a regular or fee-bump transaction envelope without querying Horizon | JSON body: `envelope` (base64 XDR) |
 | GET | `/utils/friendbot/:accountId` | Fund a testnet account via Friendbot | — |
 | GET | `/utils/convert` | Convert between XLM and stroops | `xlm` or `stroops` |
 | GET | `/utils/validate-account` | Validate a Stellar public key format | `id` |
@@ -419,6 +424,24 @@ npm start
 ```
 
 Visit `http://localhost:3000` after startup.
+
+### Docker
+
+Build and run the container:
+
+```bash
+docker build -t stellarkit-api .
+docker run -d --name stellarkit-api -p 3000:3000 stellarkit-api
+```
+
+Verify the configured and runtime users are non-root:
+
+```bash
+docker inspect --format='{{.Config.User}}' stellarkit-api
+docker exec stellarkit-api id
+```
+
+The configured user should be `node`; the runtime `id` output should have a non-zero UID. Stop the container with `docker stop stellarkit-api`.
 
 ---
 

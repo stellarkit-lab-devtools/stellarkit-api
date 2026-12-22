@@ -72,6 +72,7 @@ const accountRouter = require("./routes/account");
 const recurringPaymentsRouter = require("./routes/recurringPayments");
 const accountsRouter = require("./routes/accounts");
 const transactionsRouter = require("./routes/transactions");
+const txRouter = require("./routes/tx");
 const assetRouter = require("./routes/asset");
 const dexRouter = require("./routes/dex");
 const { validateAccountId } = require("./utils/validators");
@@ -257,6 +258,16 @@ const i18nMiddleware = require('./middleware/i18n');
 app.use(i18nMiddleware);
 app.use(metricsCollector);
 app.use(contentTypeValidator);
+app.use("/tx/decode", express.json({ limit: "80kb" }));
+app.use("/tx/decode", (err, req, res, next) => {
+  if (err) {
+    return res.status(400).json({
+      success: false,
+      error: { type: "InvalidEnvelope", message: "Request body is malformed or too large." },
+    });
+  }
+  next();
+});
 app.use(bodySizeLimit);
 app.use(rejectDuplicateQueryParams);
 app.use(hpp({ whitelist: ["limit", "order", "cursor", "operations"] }));
@@ -434,6 +445,7 @@ app.use("/account", recurringPaymentsRouter);
 app.use("/account", etagMiddleware, accountCounterpartiesRouter);
 app.use("/accounts", accountsRouter);
 app.use("/transactions", transactionsRouter);
+app.use("/tx", txRouter);
 app.use("/asset", etagMiddleware, assetRouter);
 app.use("/dex", etagMiddleware, dexRouter);
 app.use("/liquidity-pools", etagMiddleware, liquidityPoolRouter);
@@ -479,7 +491,7 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/account/:id/freeze-status/:assetCode/:assetIssuer", description: "Check if an asset is frozen on an account" },
         { method: "GET", path: "/account/:id/can-receive/:assetCode/:assetIssuer", description: "Check if an account can receive a specific asset" },
         { method: "POST", path: "/account/:id/multisig-plan", description: "Plan multisig transactions by calculating signer combinations for each threshold" },
-        { method: "POST", path: "/accounts/multisig-info", description: "Batch multisig configuration lookup for multiple accounts" },
+        { method: "POST", path: "/account/:id/authorization-check", description: "Check signer weight against operation thresholds without signatures" },
         { method: "GET", path: "/account/:id/pool-positions", description: "Calculate liquidity pool positions and share values" },
         { method: "GET", path: "/account/:id/liquidity-contribution", description: "Aggregate liquidity pool contributions by pool and asset" },
         { method: "GET", path: "/account/:id/token-holdings", description: "Non-native asset balances with resolved TOML metadata" },
@@ -489,7 +501,9 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/account/:id/volume", description: "Total transaction volume by asset over a time period" },
         { method: "GET", path: "/transactions/:id", description: "Transaction history for an account" },
         { method: "GET", path: "/transactions/:id/operations", description: "Operation history for an account" },
+        { method: "POST", path: "/tx/decode", description: "Decode and inspect a Stellar transaction envelope without querying Horizon" },
         { method: "GET", path: "/claimable-balances/:id/evaluate/:accountId", description: "Evaluate claimability of a balance for a specific account" },
+        { method: "GET", path: "/claimable-balances/:id/eligibility?claimant=G...&at=", description: "Evaluate a claimant's predicate tree at a supplied time with branch results" },
         { method: "GET", path: "/asset/:code/:issuer", description: "Asset metadata and statistics" },
         { method: "GET", path: "/asset/:code/:issuer/holders", description: "Paginated accounts holding an asset" },
         { method: "GET", path: "/asset/:code/:issuer/verify", description: "Verify asset issuer via account flags, home_domain, and stellar.toml" },
@@ -690,6 +704,12 @@ app.get("/", (req, res) => {
           path: "/account/:id/multisig-plan",
           description:
             "Plan multisig transactions by calculating signer combinations for each threshold",
+        },
+        {
+          method: "POST",
+          path: "/account/:id/authorization-check",
+          description:
+            "Check public signer weight against the thresholds required by the described operations",
         },
         {
           method: "GET",

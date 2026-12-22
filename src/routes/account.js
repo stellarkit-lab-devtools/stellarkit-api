@@ -55,7 +55,7 @@ const { normalizeEffect } = require("../utils/effectNormalizer");
 
 
 const axios = require("axios");
-const { Asset, scValToNative, xdr } = require("@stellar/stellar-sdk");
+const { Asset, StrKey } = require("@stellar/stellar-sdk");
 const { normalizeAsset, normalizeAssetFromString } = require("../utils/asset");
 const { isNativeAsset, isNonNativeAsset } = require("../utils/assetHelpers");
 const {
@@ -137,6 +137,104 @@ function normalizeSignerType(type) {
   }
 
   return type || "unknown";
+}
+
+const LOW_THRESHOLD_OPERATIONS = new Set([
+  "allow_trust",
+  "bump_sequence",
+  "set_trust_line_flags",
+]);
+const KNOWN_OPERATION_TYPES = new Set([
+  ...LOW_THRESHOLD_OPERATIONS,
+  "account_merge",
+  "begin_sponsoring_future_reserves",
+  "change_trust",
+  "claim_claimable_balance",
+  "clawback",
+  "clawback_claimable_balance",
+  "create_account",
+  "create_claimable_balance",
+  "create_passive_sell_offer",
+  "end_sponsoring_future_reserves",
+  "extend_footprint_ttl",
+  "inflation",
+  "invoke_host_function",
+  "liquidity_pool_deposit",
+  "liquidity_pool_withdraw",
+  "manage_buy_offer",
+  "manage_data",
+  "manage_sell_offer",
+  "path_payment_strict_receive",
+  "path_payment_strict_send",
+  "payment",
+  "restore_footprint",
+  "revoke_sponsorship",
+  "set_options",
+]);
+const HIGH_THRESHOLD_SET_OPTIONS = new Set([
+  "masterWeight",
+  "master_weight",
+  "lowThreshold",
+  "low_threshold",
+  "medThreshold",
+  "med_threshold",
+  "mediumThreshold",
+  "medium_threshold",
+  "highThreshold",
+  "high_threshold",
+  "signer",
+]);
+
+function normalizeOperationType(type) {
+  return type
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/-/g, "_")
+    .toLowerCase();
+}
+
+function operationThresholdLevel(operation) {
+  const type = normalizeOperationType(operation.type);
+  if (!KNOWN_OPERATION_TYPES.has(type)) return null;
+  if (LOW_THRESHOLD_OPERATIONS.has(type)) return "low";
+  if (type === "account_merge") return "high";
+  if (type === "set_options") {
+    const options = operation.options && typeof operation.options === "object"
+      ? { ...operation, ...operation.options }
+      : operation;
+    if (
+      [...HIGH_THRESHOLD_SET_OPTIONS].some(
+        (key) =>
+          Object.prototype.hasOwnProperty.call(options, key) &&
+          options[key] !== null &&
+          options[key] !== undefined,
+      )
+    ) {
+      return "high";
+    }
+  }
+  return "medium";
+}
+
+function containsSecretOrSignature(value) {
+  if (typeof value === "string") {
+    return StrKey.isValidEd25519SecretSeed(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsSecretOrSignature);
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(
+      ([key, entry]) => /secret|signature/i.test(key) || containsSecretOrSignature(entry),
+    );
+  }
+  return false;
+}
+
+function sendAuthorizationCheckError(res, type, message) {
+  return res.status(400).json({
+    success: false,
+    error: { type, message },
+  });
 }
 
 function normalizeSigningKeysResponse(account) {
@@ -8419,43 +8517,169 @@ router.get("/:id/offers-summary", async (req, res, next) => {
   }
 });
 
-const HEATMAP_DAY_NAMES = [
-  "sunday",
-  "monday",
-  "tuesday",
-  "wednesday",
-  "thursday",
-  "friday",
-  "saturday",
-];
+router.post("/:id/authorization-check", async (req, res, next) => {
+  const { id } = req.params;
+  const body = req.body;
 
-const ACTIVITY_HEATMAP_PAGE_SIZE = 200;
-const ACTIVITY_HEATMAP_MAX_PAGES = 10;
+  if (
+    StrKey.isValidEd25519SecretSeed(id) ||
+    containsSecretOrSignature(body)
+  ) {
+    return sendAuthorizationCheckError(
+      res,
+      "SensitiveInputNotAccepted",
+      "Provide public keys only; secret keys and signatures are not accepted.",
+    );
+  }
 
-/**
- * GET /account/:id/activity-heatmap?days=30
- *
- * Returns a 7x24 matrix of transaction counts by day of week and hour of day
- * (UTC), computed from the account's recent transaction history.
- *
- * Query params:
- *   - days (integer, default: 30) — lookback window in days
- *
- * Response shape:
- *   {
- *     accountId,
- *     heatmap: { monday: [24 numbers], ..., sunday: [24 numbers] },
- *     peakDay: string | null,
- *     peakHour: number | null,
- *     totalAnalysed: number
- *   }
- *
- * Returns 404 when the account does not exist.
- *
- * @example
- * GET /account/GABC.../activity-heatmap?days=7
- */
-router.get("/:id/activity-heatmap", async (req, res, next) => {
+  try {
+    validateAccountId(id);
+  } catch {
+    return sendAuthorizationCheckError(
+      res,
+      "InvalidAccountId",
+      "The account ID must be a valid Stellar public key.",
+    );
+  }
+
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    !Array.isArray(body.signers) ||
+    !Array.isArray(body.operations) ||
+    body.operations.length === 0
+  ) {
+    return sendAuthorizationCheckError(
+      res,
+      "InvalidAuthorizationCheck",
+      "Request body must include signers and at least one operation.",
+    );
+  }
+
+  const uniqueSigners = [];
+  const seenSigners = new Set();
+  for (const key of body.signers) {
+    if (typeof key !== "string" || !StrKey.isValidEd25519PublicKey(key)) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidPublicKey",
+        "signers must contain only valid Stellar public keys.",
+      );
+    }
+    if (!seenSigners.has(key)) {
+      uniqueSigners.push(key);
+      seenSigners.add(key);
+    }
+  }
+
+  const operationInputs = [];
+  for (const operation of body.operations) {
+    if (
+      !operation ||
+      typeof operation !== "object" ||
+      Array.isArray(operation) ||
+      typeof operation.type !== "string"
+    ) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidOperation",
+        "Each operation must be an object with a supported type.",
+      );
+    }
+    if (
+      operation.options !== undefined &&
+      (!operation.options || typeof operation.options !== "object" || Array.isArray(operation.options))
+    ) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidOperation",
+        "set_options options must be an object.",
+      );
+    }
+
+    const operationSources = [
+      operation.source,
+      operation.sourceAccount,
+      operation.source_account,
+    ].filter((source) => source !== undefined && source !== null);
+    if (operationSources.some((source) => source !== id)) {
+      return sendAuthorizationCheckError(
+        res,
+        "DifferentOperationSource",
+        "Operations with a different source account are not supported; use the authorization-check endpoint for that source account.",
+      );
+    }
+
+    const thresholdLevel = operationThresholdLevel(operation);
+    if (!thresholdLevel) {
+      return sendAuthorizationCheckError(
+        res,
+        "UnsupportedOperation",
+        "An operation has an unsupported Stellar operation type.",
+      );
+    }
+    operationInputs.push({
+      type: normalizeOperationType(operation.type),
+      sourceAccount: id,
+      thresholdLevel,
+    });
+  }
+
+  try {
+    const account = await server.loadAccount(id);
+    const signersByKey = new Map(
+      (account.signers || []).map((signer) => [signer.key, Number(signer.weight) || 0]),
+    );
+    const matchedSigners = [];
+    const ignoredKeys = [];
+    for (const key of uniqueSigners) {
+      if (signersByKey.has(key)) {
+        matchedSigners.push({ key, weight: signersByKey.get(key) });
+      } else {
+        ignoredKeys.push(key);
+      }
+    }
+
+    const thresholds = {
+      low: Number(account.thresholds?.low_threshold ?? 0),
+      medium: Number(account.thresholds?.med_threshold ?? 0),
+      high: Number(account.thresholds?.high_threshold ?? 0),
+    };
+    const suppliedWeight = matchedSigners.reduce(
+      (total, signer) => total + signer.weight,
+      0,
+    );
+    const hasNonZeroSigner = matchedSigners.some((signer) => signer.weight > 0);
+    const evaluatedOperations = operationInputs.map((operation) => {
+      const requiredWeight = thresholds[operation.thresholdLevel];
+      return {
+        ...operation,
+        requiredWeight,
+        suppliedWeight,
+        authorized: suppliedWeight >= requiredWeight && hasNonZeroSigner,
+      };
+    });
+    const requiredWeight = Math.max(
+      ...evaluatedOperations.map((operation) => operation.requiredWeight),
+    );
+
+    return success(res, {
+      accountId: id,
+      authorized: suppliedWeight >= requiredWeight && hasNonZeroSigner,
+      requiredWeight,
+      suppliedWeight,
+      thresholds,
+      operations: evaluatedOperations,
+      matchedSigners,
+      ignoredKeys,
+    });
+  } catch (err) {
+    handleAccountNotFound(err, next, id);
+  }
+});
+
+router.post("/:id/multisig-plan", async (req, res, next) => {
   try {
     const { id } = req.params;
     validateAccountId(id);
