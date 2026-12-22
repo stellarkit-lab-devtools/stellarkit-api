@@ -37,7 +37,10 @@ function buildServerTimingHeader({ totalMs, upstreamMs, cacheStatus }) {
   ].join(', ');
 }
 
-function createApp({ corsOrigins = ['https://example.com'], serverTimingEnabled = true } = {}) {
+function createApp({
+  corsOrigins = ['https://example.com'],
+  serverTimingEnabled = true,
+} = {}) {
   const cache = new Map();
 
   const server = http.createServer((req, res) => {
@@ -60,7 +63,9 @@ function createApp({ corsOrigins = ['https://example.com'], serverTimingEnabled 
               cacheStatus,
             })
           );
-          res.setHeader('Timing-Allow-Origin', corsOrigins.join(', '));
+          if (corsOrigins.length > 0) {
+            res.setHeader('Timing-Allow-Origin', corsOrigins.join(', '));
+          }
         }
 
         res.statusCode = statusCode;
@@ -271,4 +276,74 @@ test('durations are rounded to 0.1 ms', async () => {
   } finally {
     await close(server);
   }
+});
+
+test('cache HIT responses have zero upstream duration', async () => {
+  const server = await listen(createApp());
+  try {
+    await request(server, '/hit-upstream?delay=30');
+    const res = await request(server, '/hit-upstream?delay=30');
+    const metrics = parseServerTiming(res.headers['server-timing']);
+
+    assert.equal(metrics.cache.desc, 'HIT');
+    assert.equal(Number(metrics.upstream.dur), 0);
+  } finally {
+    await close(server);
+  }
+});
+
+test('cache status is tracked independently for distinct keys', async () => {
+  const server = await listen(createApp());
+  try {
+    await request(server, '/first-key?delay=5');
+    await request(server, '/second-key?delay=5');
+
+    const first = await request(server, '/first-key?delay=5');
+    const second = await request(server, '/second-key?delay=5');
+
+    assert.equal(
+      parseServerTiming(first.headers['server-timing']).cache.desc,
+      'HIT'
+    );
+    assert.equal(
+      parseServerTiming(second.headers['server-timing']).cache.desc,
+      'HIT'
+    );
+  } finally {
+    await close(server);
+  }
+});
+
+test('Timing-Allow-Origin is omitted when no origins are configured', async () => {
+  const server = await listen(createApp({ corsOrigins: [] }));
+  try {
+    const res = await request(server, '/no-cors?delay=5');
+    assert.ok(res.headers['server-timing']);
+    assert.equal(res.headers['timing-allow-origin'], undefined);
+  } finally {
+    await close(server);
+  }
+});
+
+test('total duration includes and is never smaller than upstream duration', async () => {
+  const server = await listen(createApp());
+  try {
+    const res = await request(server, '/duration-order?delay=40');
+    const metrics = parseServerTiming(res.headers['server-timing']);
+    const total = Number(metrics.total.dur);
+    const upstream = Number(metrics.upstream.dur);
+
+    assert.ok(Number.isFinite(total));
+    assert.ok(Number.isFinite(upstream));
+    assert.ok(total >= upstream);
+  } finally {
+    await close(server);
+  }
+});
+
+test('roundTenth uses tenths for positive and negative test values', () => {
+  assert.equal(roundTenth(0), 0);
+  assert.equal(roundTenth(1.24), 1.2);
+  assert.equal(roundTenth(1.25), 1.3);
+  assert.equal(roundTenth(-1.25), -1.2);
 });
