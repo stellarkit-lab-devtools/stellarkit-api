@@ -8,6 +8,9 @@ Every numeric limit, cap and default currently implemented in the codebase, in o
 
 | Area | Limit / default | Value | Source file | Constant | Env var? |
 | --- | --- | --- | --- | --- | --- |
+| Response compression | Minimum JSON response size | `1024` bytes (1 KB) | `src/middleware/responseCompression.js` | `RESPONSE_COMPRESSION_THRESHOLD_BYTES` | No |
+| Ledger timing | Default ledger window | `100` ledgers | `src/routes/network.js` | `LEDGER_TIMING_DEFAULT_WINDOW` | No |
+| Ledger timing | Maximum ledger window | `200` ledgers | `src/routes/network.js` | `LEDGER_TIMING_MAX_WINDOW` | No |
 | Rate limiting | Default requests per window per route group | `100` | `src/middleware/rateLimit.ts` | `DEFAULT_RATE_LIMIT_MAX` | Yes — `RATE_LIMIT_MAX` |
 | Rate limiting | Maximum requests per window per route group | `1000` | `src/middleware/rateLimit.ts` | `MAX_RATE_LIMIT_MAX` | No — hard cap on `RATE_LIMIT_MAX` |
 | Rate limiting | Window length | `60` seconds | `src/middleware/rateLimit.ts` | `RATE_LIMIT_WINDOW_SECONDS` | Yes — `RATE_LIMIT_WINDOW_SECONDS` |

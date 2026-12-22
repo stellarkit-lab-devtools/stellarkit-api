@@ -29,7 +29,7 @@ require("./services/debugWindow");
 const helmet = require("helmet");
 const hpp = require("hpp");
 const cors = require("cors");
-const compression = require("compression");
+const { responseCompression } = require("./middleware/responseCompression");
 
 const logger = require("./utils/logger");
 const { parseStellarAmount } = require("./utils/parseStellarAmount");
@@ -223,8 +223,7 @@ app.use(helmet());
 app.use(require("./routes/securityTxt"));
 // Reject TRACE/CONNECT/OPTIONS/PUT/HEAD/etc. before CORS or route handlers
 app.use(restrictHttpMethods);
-// Skip compression for responses smaller than 1 KB ΓÇö gzip headers alone can exceed tiny payloads
-app.use(compression({ threshold: 1024 }));
+app.use(responseCompression);
 // CORS configuration
 const allowedOriginsEnv = process.env.ALLOWED_ORIGINS;
 if (allowedOriginsEnv) {
