@@ -1,0 +1,70 @@
+name: Feature request
+description: Suggest a new feature or enhancement
+title: "[Feature]: "
+labels:
+  - feature
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to suggest a feature! Please fill out the sections below so we can understand the problem and the expected outcome.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What problem does this feature solve? Describe the use case and any relevant context.
+      placeholder: A clear and concise description of the feature you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance Criteria
+      description: List the concrete, testable conditions that must be met for this feature to be considered done.
+      placeholder: |
+        - [ ] Criterion 1
+        - [ ] Criterion 2
+    validations:
+      required: true
+  - type: dropdown
+    id: complexity
+    attributes:
+      label: Complexity
+      description: How complex do you estimate this change to be?
+      options:
+        - trivial
+        - medium
+        - high
+    validations:
+      required: true
+  - type: dropdown
+    id: affected-area
+    attributes:
+      label: Affected area
+      description: Which part of the project does this feature touch?
+      options:
+        - routes
+        - middleware
+        - SDK
+        - docs
+        - config
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: Anything that should explicitly not be part of this feature.
+      placeholder: Optional. List related items that are intentionally excluded.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I have searched existing issues and this feature has not been requested before.
+          required: true
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

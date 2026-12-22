@@ -1,5 +1,31 @@
+﻿// Registered route files (alphabetical order):
+//   account.counterparties  ΓåÆ /account/:id/counterparties
+//   account                 ΓåÆ /account/:id/*
+//   accounts                ΓåÆ /accounts/*
+//   asset                   ΓåÆ /asset/*
+//   cacheStats              ΓåÆ /cache/*
+//   claimableBalances       ΓåÆ /claimable-balances/*
+//   dex                     ΓåÆ /dex/*
+//   feeEstimate             ΓåÆ /fee-estimate/*
+//   liquidityPool           ΓåÆ /liquidity-pools/*
+//   metrics                 ΓåÆ /metrics
+//   network                 ΓåÆ /network/*
+//   networkStatus           ΓåÆ /network-status
+//   soroban                 ΓåÆ /soroban/*
+//   stellarToml             ΓåÆ /stellar-toml/*
+//   stream                  ΓåÆ /stream/*
+//   transaction.effects     ΓåÆ /transaction/:hash/effects
+//   transactions            ΓåÆ /transactions/*
+//   utils                   ΓåÆ /utils/*
+//   webhooks                ΓåÆ /webhooks/*
+//   assetsOverview          ΓåÆ /assets-overview
+
 require("dotenv").config();
 const express = require("express");
+const { installProcessHandlers } = require("./services/processHandlers");
+installProcessHandlers({ exit: process.exit });
+// Live log-level debug window (SIGUSR2 on POSIX platforms)
+require("./services/debugWindow");
 const helmet = require("helmet");
 const hpp = require("hpp");
 const cors = require("cors");
@@ -8,7 +34,7 @@ const compression = require("compression");
 const logger = require("./utils/logger");
 const { parseStellarAmount } = require("./utils/parseStellarAmount");
 const { setupWebSocket } = require("./websocket");
-const { server, horizonUrl, NETWORK } = require("./config/stellar");
+const { server, horizonUrl, NETWORK, getActiveHorizonHost } = require("./config/stellar");
 const cacheService = require("./services/cache");
 const networkStatusCache = cacheService;
 const feeEstimateCache = cacheService;
@@ -16,13 +42,17 @@ const { fetchNetworkStatus } = require("./utils/mapNetworkStatus");
 const { mapFeeStats } = require("./utils/mapFeeEstimate");
 const { getHorizonHealth } = require("./utils/horizonHealth");
 const cacheTTL = require("./config/cacheConfig");
+const { cacheKey: buildCacheKey } = require("./utils/cacheKey");
 
 const rateLimiter = require("./middleware/rateLimiter");
+const { buildDisabledRoutesMiddleware } = require("./middleware/disabledRoutes");
+const readinessProbe = require("./services/readinessProbe");
 const restrictHttpMethods = require("./middleware/restrictHttpMethods");
 const contentTypeValidator = require("./middleware/contentTypeValidator");
 const bodySizeLimit = require("./middleware/bodySizeLimit");
 const errorHandler = require("./middleware/errorHandler");
 const requestIdMiddleware = require("./middleware/requestId");
+const { requestContextMiddleware } = require("./utils/requestContext");
 const requestLogger = require("./middleware/requestLogger");
 const metricsCollector = require("./middleware/metricsCollector");
 const apiKeyMiddleware = require("./middleware/apiKeyAuth");
@@ -30,6 +60,7 @@ const sanitize = require("./middleware/sanitize");
 const rejectDuplicateQueryParams = require("./middleware/rejectDuplicateQueryParams");
 const coerceQueryParams = require("./middleware/coerceQueryParams");
 const etagMiddleware = require("./middleware/etag");
+const { maintenanceMiddleware } = require("./middleware/maintenance");
 const routeCounter = require("./middleware/routeCounter");
 const metricsService = require("./services/metrics");
 
@@ -38,13 +69,16 @@ const webhooksRouter = require("./routes/webhooks");
 const contractEventPoller = require("./services/contractEventPoller");
 const feeEstimateRouter = require("./routes/feeEstimate");
 const accountRouter = require("./routes/account");
+const recurringPaymentsRouter = require("./routes/recurringPayments");
 const accountsRouter = require("./routes/accounts");
 const transactionsRouter = require("./routes/transactions");
+const txRouter = require("./routes/tx");
 const assetRouter = require("./routes/asset");
 const dexRouter = require("./routes/dex");
 const sep10Router = require("./routes/sep10");
 const { validateAccountId } = require("./utils/validators");
 const { success } = require("./utils/response");
+const { getDocsUrl } = require("./utils/errorTypes");
 const liquidityPoolRouter = require("./routes/liquidityPool");
 const streamRouter = require("./routes/stream");
 const utilsRouter = require("./routes/utils");
@@ -59,6 +93,10 @@ const assetsOverviewRouter = require("./routes/assetsOverview");
 const app = express();
 // Disable server identification header for security
 app.disable("x-powered-by");
+app.use(requestIdMiddleware);
+app.use(require("./middleware/traceContext"));
+app.use(requestContextMiddleware);
+app.use(require("./middleware/urlLimits"));
 const { normalizeAmountFields } = require("./utils/response");
 
 const PORT = process.env.PORT || 3000;
@@ -75,7 +113,11 @@ async function warmNetworkStatusCache({
     horizonUrl,
   });
 
-  cacheService.set("network-status", data, cacheTTL.networkStatus);
+  cacheService.set(
+    buildCacheKey({ query: {} }, { namespace: "network-status", allowedParams: [] }),
+    data,
+    cacheTTL.networkStatus
+  );
   const writeWarmLog =
     typeof customLogger.info === "function"
       ? customLogger.info.bind(customLogger)
@@ -102,7 +144,7 @@ async function warmFeeEstimateCache({
       economy: {
         stroops: parseInt(feeStats.fee_charged.min),
         xlm: parseStellarAmount(parseInt(feeStats.fee_charged.min)),
-        description: "Minimum — may be slow during congestion",
+        description: "Minimum ΓÇö may be slow during congestion",
       },
       standard: {
         stroops: recommended,
@@ -140,7 +182,14 @@ async function warmFeeEstimateCache({
     },
   };
 
-  cacheService.set("fee-estimate:1", data, cacheTTL.feeEstimate);
+  cacheService.set(
+    buildCacheKey(
+      { query: {} },
+      { namespace: "fee-estimate", allowedParams: ["operations"], defaults: { operations: 1 } }
+    ),
+    data,
+    cacheTTL.feeEstimate
+  );
   const writeWarmLog =
     typeof customLogger.info === "function"
       ? customLogger.info.bind(customLogger)
@@ -170,11 +219,12 @@ async function warmStartupCaches({
   });
 }
 
-// ── Security & Parsing ──────────────────────────────────────────────────────
+// ΓöÇΓöÇ Security & Parsing ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.use(helmet());
+app.use(require("./routes/securityTxt"));
 // Reject TRACE/CONNECT/OPTIONS/PUT/HEAD/etc. before CORS or route handlers
 app.use(restrictHttpMethods);
-// Skip compression for responses smaller than 1 KB — gzip headers alone can exceed tiny payloads
+// Skip compression for responses smaller than 1 KB ΓÇö gzip headers alone can exceed tiny payloads
 app.use(compression({ threshold: 1024 }));
 // CORS configuration
 const allowedOriginsEnv = process.env.ALLOWED_ORIGINS;
@@ -204,31 +254,47 @@ if (allowedOriginsEnv) {
 } else {
   app.use(cors());
 }
-app.use(requestIdMiddleware);
 app.use(requestLogger);
+const i18nMiddleware = require('./middleware/i18n');
+app.use(i18nMiddleware);
 app.use(metricsCollector);
 app.use(contentTypeValidator);
+app.use("/tx/decode", express.json({ limit: "80kb" }));
+app.use("/tx/decode", (err, req, res, next) => {
+  if (err) {
+    return res.status(400).json({
+      success: false,
+      error: { type: "InvalidEnvelope", message: "Request body is malformed or too large." },
+    });
+  }
+  next();
+});
 app.use(bodySizeLimit);
 app.use(rejectDuplicateQueryParams);
 app.use(hpp({ whitelist: ["limit", "order", "cursor", "operations"] }));
 
-// ── Metrics request counter ─────────────────────────────────────────────────
+// ΓöÇΓöÇ Metrics request counter ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 // Count ALL requests (including /metrics) before routing
 app.use((req, res, next) => {
   metricsService.incrementRequests();
   next();
 });
 
-// ── Metrics (excluded from rate limiting) ───────────────────────────────────
+// ΓöÇΓöÇ Metrics (excluded from rate limiting) ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+// Enforce admin scope before the metrics router is mounted; the global API key
+// middleware below is mounted later in the chain.
+app.use("/metrics", apiKeyMiddleware);
 app.use("/metrics", metricsRouter);
 
-// ── Rate Limiting ───────────────────────────────────────────────────────────
+// ΓöÇΓöÇ Rate Limiting ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.use(rateLimiter);
 
-// ── Input Sanitization ──────────────────────────────────────────────────────
+// ΓöÇΓöÇ Input Sanitization ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.use(sanitize);
+// ── Maintenance mode — returns 503 on all routes except /health ─────────────
+app.use(maintenanceMiddleware);
 app.use(coerceQueryParams);
-// ── Per-route request counter ──────────────────────────────────────────────
+// ΓöÇΓöÇ Per-route request counter ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 // Runs after body parsing and sanitisation so req.body is available; routes
 // are matched before this middleware fires (res.on("finish")), meaning
 // req.route is populated and we track the pattern, not the raw URL.
@@ -239,11 +305,19 @@ app.use((req, res, next) => {
   next();
 });
 
-// ── Health Check ────────────────────────────────────────────────────────────
+// ΓöÇΓöÇ Health Check ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.get("/health", async (req, res) => {
   const network = process.env.STELLAR_NETWORK || NETWORK || "testnet";
   const horizon = await getHorizonHealth({ server, network });
+  if (getActiveHorizonHost) horizon.host = getActiveHorizonHost();
   const status = horizon.status === "ok" ? "ok" : horizon.status;
+
+  const rawCommit = process.env.GIT_SHA || null;
+  const build = {
+    commit: rawCommit ? rawCommit.slice(0, 7) : null,
+    builtAt: process.env.BUILD_TIME || null,
+    nodeEnv: process.env.NODE_ENV || "development",
+  };
 
   res.json({
     success: true,
@@ -257,23 +331,56 @@ app.get("/health", async (req, res) => {
       nodeVersion: process.version,
       startedAt: SERVER_STARTED_AT,
       horizon,
+      build,
+      ...(req.maintenanceMode ? { maintenance: true } : {}),
     },
   });
 });
 
-// ── API Key Authentication ─────────────────────────────────────────────────────
+// ΓöÇΓöÇ Liveness probe ΓÇö no upstream calls, always 200 while the process runs ΓöÇΓöÇ
+app.get("/health/live", (_req, res) => {
+  res.status(200).json({ status: "alive" });
+});
+
+// ΓöÇΓöÇ Readiness probe ΓÇö 200 only when config is loaded and Horizon probe is fresh
+app.get("/health/ready", (_req, res) => {
+  const status = readinessProbe.getStatus();
+  if (status === "ready") {
+    return res.status(200).json({ status: "ready" });
+  }
+  return res.status(503).json({ status });
+});
+
+// ΓöÇΓöÇ API Key Authentication ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.use(apiKeyMiddleware);
 
-// ── API Routes ───────────────────────────────────────────────────────────────
+app.get("/usage", async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    res.json(await rateLimiter.getUsage(req));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ΓöÇΓöÇ Disabled Routes ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+// Mount before route handlers so disabled routes never make upstream calls.
+const disabledRoutesEnv = process.env.DISABLED_ROUTES || "";
+const disabledRoutesMiddleware = buildDisabledRoutesMiddleware(disabledRoutesEnv);
+app.use(disabledRoutesMiddleware);
+
+// ΓöÇΓöÇ API Routes ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.use("/network-status", networkStatusRouter);
 app.use("/network", networkStatusRouter);
 app.use("/fee-estimate", feeEstimateRouter);
 // Apply ETag middleware to cached endpoints
 app.use("/network-status", etagMiddleware, networkStatusRouter);
 app.use("/fee-estimate", etagMiddleware, feeEstimateRouter);
+const { validateBody } = require("./middleware/validateBody");
+const schemas = require("./middleware/bodySchemas");
 const accountCounterpartiesRouter = require("./routes/account.counterparties");
 const accountsBatchRouter = express.Router();
-accountsBatchRouter.post("/multisig-info", async (req, res, next) => {
+accountsBatchRouter.post("/multisig-info", validateBody(schemas.multisigInfo), async (req, res, next) => {
   try {
     const { accountIds } = req.body;
 
@@ -335,9 +442,11 @@ accountsBatchRouter.post("/multisig-info", async (req, res, next) => {
 });
 app.use("/accounts", accountsBatchRouter);
 app.use("/account", etagMiddleware, accountRouter);
+app.use("/account", recurringPaymentsRouter);
 app.use("/account", etagMiddleware, accountCounterpartiesRouter);
 app.use("/accounts", accountsRouter);
 app.use("/transactions", transactionsRouter);
+app.use("/tx", txRouter);
 app.use("/asset", etagMiddleware, assetRouter);
 app.use("/dex", etagMiddleware, dexRouter);
 app.use("/sep10", sep10Router);
@@ -355,7 +464,7 @@ app.use("/network", etagMiddleware, networkRouter);
 const transactionEffectsRouter = require("./routes/transaction.effects");
 app.use("/transaction", etagMiddleware, transactionEffectsRouter);
 
-// ── Root
+// ΓöÇΓöÇ Root
 app.get("/", (req, res) => {
   res.json({
     success: true,
@@ -367,6 +476,8 @@ app.get("/", (req, res) => {
       network: process.env.STELLAR_NETWORK || "testnet",
       endpoints: [
         { method: "GET", path: "/health", description: "Service health check" },
+        { method: "GET", path: "/health/live", description: "Liveness probe (always 200, no upstream calls)" },
+        { method: "GET", path: "/health/ready", description: "Readiness probe (200 when Horizon probe is fresh)" },
         { method: "GET", path: "/network-status", description: "Latest ledger, fees, and protocol info" },
         { method: "GET", path: "/fee-estimate", description: "Fee tiers for transaction submission" },
         { method: "GET", path: "/fee-estimate?operations=N", description: "Fee estimate for N operations" },
@@ -382,13 +493,19 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/account/:id/freeze-status/:assetCode/:assetIssuer", description: "Check if an asset is frozen on an account" },
         { method: "GET", path: "/account/:id/can-receive/:assetCode/:assetIssuer", description: "Check if an account can receive a specific asset" },
         { method: "POST", path: "/account/:id/multisig-plan", description: "Plan multisig transactions by calculating signer combinations for each threshold" },
-        { method: "POST", path: "/accounts/multisig-info", description: "Batch multisig configuration lookup for multiple accounts" },
+        { method: "POST", path: "/account/:id/authorization-check", description: "Check signer weight against operation thresholds without signatures" },
         { method: "GET", path: "/account/:id/pool-positions", description: "Calculate liquidity pool positions and share values" },
+        { method: "GET", path: "/account/:id/liquidity-contribution", description: "Aggregate liquidity pool contributions by pool and asset" },
+        { method: "GET", path: "/account/:id/token-holdings", description: "Non-native asset balances with resolved TOML metadata" },
+        { method: "GET", path: "/account/:id/pending-effects", description: "Submitted operations that have not yet produced confirmed effects" },
+        { method: "GET", path: "/account/:id/historical-balances", description: "Balance snapshots over time reconstructed from payment and trade history" },
         { method: "GET", path: "/account/:id/transactions/search", description: "Search account transactions by memo content" },
         { method: "GET", path: "/account/:id/volume", description: "Total transaction volume by asset over a time period" },
         { method: "GET", path: "/transactions/:id", description: "Transaction history for an account" },
         { method: "GET", path: "/transactions/:id/operations", description: "Operation history for an account" },
+        { method: "POST", path: "/tx/decode", description: "Decode and inspect a Stellar transaction envelope without querying Horizon" },
         { method: "GET", path: "/claimable-balances/:id/evaluate/:accountId", description: "Evaluate claimability of a balance for a specific account" },
+        { method: "GET", path: "/claimable-balances/:id/eligibility?claimant=G...&at=", description: "Evaluate a claimant's predicate tree at a supplied time with branch results" },
         { method: "GET", path: "/asset/:code/:issuer", description: "Asset metadata and statistics" },
         { method: "GET", path: "/asset/:code/:issuer/holders", description: "Paginated accounts holding an asset" },
         { method: "GET", path: "/asset/:code/:issuer/verify", description: "Verify asset issuer via account flags, home_domain, and stellar.toml" },
@@ -403,6 +520,7 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/dex/price/:sellAsset/:buyAsset", description: "Calculate effective exchange rate via best DEX payment path" },
         { method: "GET", path: "/liquidity-pools/:id/profitability", description: "Estimate annualized fee income for a liquidity pool" },
         { method: "GET", path: "/liquidity-pools/:id/reserve-ratio", description: "Get reserve ratio and drift from equal for a liquidity pool" },
+        { method: "GET", path: "/liquidity-pools/:id/activity", description: "Deposits, withdrawals and lifecycle events (created, removed, revoked) for a liquidity pool (?type= filter)" },
         { method: "GET", path: "/assets-overview", description: "Summary of total assets, trustlines, liquidity pools, and top 5 assets by trustline count" },
         { method: "GET", path: "/utils/friendbot/:accountId", description: "Fund a testnet account via Friendbot (testnet only)" },
         { method: "GET", path: "/utils/convert?xlm=:xlm", description: "Convert between XLM and stroops" },
@@ -413,6 +531,7 @@ app.get("/", (req, res) => {
         { method: "GET", path: "/soroban/contract/:id/storage", description: "Soroban contract instance-storage entries" },
         { method: "GET", path: "/soroban/contract/:id/functions", description: "Exported Soroban contract function signatures parsed from the contract ABI" },
         { method: "GET", path: "/soroban/contract/:id/invoke-simulation", description: "Simulate a Soroban contract function invocation to estimate fees and resource usage without submitting to the network" },
+        { method: "GET", path: "/soroban/contract/:id/token-info", description: "Token name, symbol and decimals for a Soroban contract via read-only simulation (detects Stellar Asset Contracts)" },
         { method: "POST", path: "/accounts/transaction-counts", description: "Batch transaction count lookup for up to 20 accounts including first and last transaction timestamps" },
         { method: "GET", path: "/liquidity-pools/:id", description: "Live Horizon liquidity pool details" },
         {
@@ -482,6 +601,8 @@ app.get("/", (req, res) => {
           description: "Real-time stream of live Stellar ledger updates",
         },
         { method: "GET", path: "/health", description: "Service health check" },
+        { method: "GET", path: "/health/live", description: "Liveness probe (always 200)" },
+        { method: "GET", path: "/health/ready", description: "Readiness probe (200 when ready)" },
         {
           method: "GET",
           path: "/network-status",
@@ -506,6 +627,12 @@ app.get("/", (req, res) => {
           method: "GET",
           path: "/account/:id/trustlines",
           description: "Trustlines with TOML asset metadata resolved",
+        },
+        {
+          method: "GET",
+          path: "/account/:id/trustline-history",
+          description:
+            "Trustline lifecycle events (created, removed, limit changes, authorisation), filterable by ?type= and ?asset=",
         },
         {
           method: "GET",
@@ -581,9 +708,35 @@ app.get("/", (req, res) => {
             "Plan multisig transactions by calculating signer combinations for each threshold",
         },
         {
+          method: "POST",
+          path: "/account/:id/authorization-check",
+          description:
+            "Check public signer weight against the thresholds required by the described operations",
+        },
+        {
           method: "GET",
           path: "/account/:id/pool-positions",
           description: "Calculate liquidity pool positions and share values",
+        },
+        {
+          method: "GET",
+          path: "/account/:id/liquidity-contribution",
+          description: "Aggregate liquidity pool contributions by pool and asset",
+        },
+        {
+          method: "GET",
+          path: "/account/:id/token-holdings",
+          description: "Non-native asset balances with resolved TOML metadata",
+        },
+        {
+          method: "GET",
+          path: "/account/:id/pending-effects",
+          description: "Submitted operations that have not yet produced confirmed effects",
+        },
+        {
+          method: "GET",
+          path: "/account/:id/historical-balances",
+          description: "Balance snapshots over time reconstructed from payment and trade history",
         },
         {
           method: "GET",
@@ -652,7 +805,7 @@ app.get("/", (req, res) => {
         {
           method: "GET",
           path: "/network/fee-percentiles",
-          description: "Fee percentile distribution (p10–p99) with accepted fee range and ledger sequence",
+          description: "Fee percentile distribution (p10ΓÇôp99) with accepted fee range and ledger sequence",
         },
         {
           method: "GET",
@@ -663,6 +816,12 @@ app.get("/", (req, res) => {
           method: "GET",
           path: "/network/validators",
           description: "Current validator list grouped by organisation",
+        },
+        {
+          method: "GET",
+          path: "/network/soroban-stats",
+          description:
+            "Share of the last 24h of operations that are Soroban-related, invocation count, and Soroban fee revenue (cached; ?fresh=true bypasses cache)",
         },
         {
           method: "GET",
@@ -686,6 +845,24 @@ app.get("/", (req, res) => {
           path: "/dex/top-markets",
           description:
             "Top DEX trading pairs by volume with spread (optional ?limit=, default 10, max 50)",
+        },
+        {
+          method: "GET",
+          path: "/dex/volume-leaders",
+          description:
+            "Top assets by 24h DEX volume against XLM (optional ?limit=, default 10, max 50)",
+        },
+        {
+          method: "GET",
+          path: "/account/:id/payment-counterparty-risk",
+          description:
+            "Risk assessment of an account's top payment counterparties (optional ?limit=, default 10, max 20)",
+        },
+        {
+          method: "GET",
+          path: "/account/:id/offers-summary",
+          description:
+            "Open offer count, amount locked in sell offers and committed in buy offers per asset, and oldest offer age (cached; ?fresh=true bypasses cache)",
         },
         {
           method: "GET",
@@ -737,7 +914,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// ── 404 ───────────────────────────────────────────────────────────────────────
+// ΓöÇΓöÇ 404 ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -748,10 +925,43 @@ app.use((req, res) => {
   });
 });
 
-// ── Global Error Handler ──────────────────────────────────────────────────────
+// ΓöÇΓöÇ Global Error Handler ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 app.use(errorHandler);
 
-// ── Start ────────────────────────────────────────────────────────────────────
+// ΓöÇΓöÇ Disabled Routes: warn on unmatched patterns ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+// After all routes are mounted, check whether any DISABLED_ROUTES patterns
+// match no registered route.  We collect mount points from the Express router
+// stack (the `path` property on each layer).
+if (disabledRoutesEnv) {
+  const registeredPaths = [];
+  if (app._router && app._router.stack) {
+    for (const layer of app._router.stack) {
+      if (typeof layer.path === "string" && layer.path) {
+        registeredPaths.push(layer.path);
+      } else if (layer.route && layer.route.path) {
+        registeredPaths.push(layer.route.path);
+      }
+    }
+  }
+  const patterns = disabledRoutesEnv.split(",").map((s) => s.trim()).filter(Boolean);
+  for (const pattern of patterns) {
+    let matches = false;
+    if (/^[A-Z]+\s+\//.test(pattern)) {
+      const pathPart = pattern.split(/\s+/).slice(1).join(" ");
+      matches = registeredPaths.some((p) => p === pathPart || p.startsWith(pathPart.replace(/\/$/, "") + "/") || pathPart.startsWith(p.replace(/\/$/, "") + "/"));
+    } else if (pattern.endsWith("/*")) {
+      const prefix = pattern.slice(0, -1);
+      matches = registeredPaths.some((p) => p === prefix.slice(0, -1) || p.startsWith(prefix));
+    } else {
+      matches = registeredPaths.some((p) => p === pattern || p.startsWith(pattern + "/") || pattern.startsWith(p + "/"));
+    }
+    if (!matches) {
+      logger.warn(`DISABLED_ROUTES: pattern "${pattern}" matches no registered routes`);
+    }
+  }
+}
+
+// ΓöÇΓöÇ Start ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 function startServer({
   appInstance = app,
   port = PORT,
@@ -759,13 +969,24 @@ function startServer({
   setupWebSocketHook = setupWebSocket,
 } = {}) {
   const httpServer = appInstance.listen(port, () => {
-    logger.log(`\n🚀 StellarKit API running on port ${port}`);
-    logger.log(`🌐 Network : ${process.env.STELLAR_NETWORK || "testnet"}`);
-    logger.log(`📖 Docs    : http://localhost:${port}/\n`);
+    const pkg = require("../package.json");
+    const rawCommit = process.env.GIT_SHA || null;
+    const commit = rawCommit ? rawCommit.slice(0, 7) : null;
+    const builtAt = process.env.BUILD_TIME || null;
+
+    logger.log(`\n≡ƒÜÇ StellarKit API running on port ${port}`);
+    logger.log(`≡ƒîÉ Network : ${process.env.STELLAR_NETWORK || "testnet"}`);
+    logger.log(`≡ƒôª Version : ${pkg.version}${commit ? ` (${commit})` : ""}`);
+    if (builtAt) logger.log(`≡ƒòÉ Built   : ${builtAt}`);
+    logger.log(`≡ƒôû Docs    : http://localhost:${port}/\n`);
 
     warmStartupCaches({ logger }).catch((err) => {
       logger.error(`[CACHE WARM] startup warmup failed: ${err.message}`);
     });
+
+    // Start the background readiness probe so /health/ready reflects
+    // Horizon connectivity without per-request upstream calls.
+    readinessProbe.start(() => server);
   });
 
   setupWebSocketHook(httpServer);

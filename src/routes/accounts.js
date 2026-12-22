@@ -1,4 +1,6 @@
 const express = require("express");
+const { validateBody } = require("../middleware/validateBody");
+const schemas = require("../middleware/bodySchemas");
 const router = express.Router();
 const accountRouter = require("./account");
 const { server, NETWORK } = require("../config/stellar");
@@ -9,6 +11,7 @@ const {
 } = require("../utils/validators");
 const { isNativeAsset, isNonNativeAsset } = require("../utils/assetHelpers");
 const { formatAmount } = require("../utils/formatAmount");
+const { mapLimit, UPSTREAM_CONCURRENCY } = require("../utils/mapLimit");
 
 const ZERO_NATIVE_BALANCE = {
   balance: "0.0000000",
@@ -133,27 +136,25 @@ function validateAddressBatch(addresses, fieldName = "addresses", maxAddresses =
  * Request body: { "addresses": ["G...", "G..."] }
  * Response: { success: true, data: { results: { "G...": { balance, buyingLiabilities, sellingLiabilities } } } }
  */
-router.post("/native-balances", async (req, res, next) => {
+router.post("/native-balances", validateBody(schemas.nativeBalances), async (req, res, next) => {
   try {
     const { addresses } = req.body;
     validateAddressBatch(addresses);
 
     const results = {};
 
-    await Promise.all(
-      addresses.map(async (address) => {
-        try {
-          const account = await server.loadAccount(address);
-          results[address] = extractNativeBalance(account);
-        } catch (err) {
-          if (err && err.response && err.response.status === 404) {
-            results[address] = { ...ZERO_NATIVE_BALANCE };
-          } else {
-            throw err;
-          }
+    await mapLimit(addresses, UPSTREAM_CONCURRENCY, async (address) => {
+      try {
+        const account = await server.loadAccount(address);
+        results[address] = extractNativeBalance(account);
+      } catch (err) {
+        if (err && err.response && err.response.status === 404) {
+          results[address] = { ...ZERO_NATIVE_BALANCE };
+        } else {
+          throw err;
         }
-      }),
-    );
+      }
+    });
 
     return success(res, { results });
   } catch (err) {
@@ -179,7 +180,7 @@ function validateEffectsLimit(limit) {
   return Math.min(numericLimit, 10);
 }
 
-router.post("/effects", async (req, res, next) => {
+router.post("/effects", validateBody(schemas.accountEffects), async (req, res, next) => {
   try {
     const { addresses, limit } = req.body || {};
     validateAddressBatch(addresses, "addresses", 10);
@@ -187,27 +188,25 @@ router.post("/effects", async (req, res, next) => {
 
     const results = {};
 
-    await Promise.all(
-      addresses.map(async (address) => {
-        try {
-          const response = await server
-            .effects()
-            .forAccount(address)
-            .order("desc")
-            .limit(normalizedLimit)
-            .call();
+    await mapLimit(addresses, UPSTREAM_CONCURRENCY, async (address) => {
+      try {
+        const response = await server
+          .effects()
+          .forAccount(address)
+          .order("desc")
+          .limit(normalizedLimit)
+          .call();
 
-          const effects = (response.records || []).map((effect) => accountRouter.normalizeEffect(effect));
-          results[address] = { effects };
-        } catch (err) {
-          if (err && err.response && err.response.status === 404) {
-            results[address] = { effects: [] };
-            return;
-          }
-          throw err;
+        const effects = (response.records || []).map((effect) => accountRouter.normalizeEffect(effect));
+        results[address] = { effects };
+      } catch (err) {
+        if (err && err.response && err.response.status === 404) {
+          results[address] = { effects: [] };
+          return;
         }
-      }),
-    );
+        throw err;
+      }
+    });
 
     return success(res, { results });
   } catch (err) {
@@ -215,7 +214,7 @@ router.post("/effects", async (req, res, next) => {
   }
 });
 
-router.post("/trust-status", async (req, res, next) => {
+router.post("/trust-status", validateBody(schemas.trustStatus), async (req, res, next) => {
   try {
     const { addresses, asset } = req.body;
     validateAddressBatch(addresses);
@@ -274,10 +273,10 @@ router.post("/trust-status", async (req, res, next) => {
 
     const normalizedCode = code.toUpperCase();
 
-    // Fetch account data in parallel
+    // Fetch account data with bounded concurrency
     const results = {};
 
-    const accountDataPromises = addresses.map(async (address) => {
+    const accountDataPromises = mapLimit(addresses, UPSTREAM_CONCURRENCY, async (address) => {
       try {
         const account = await server.loadAccount(address);
         const trustlines = account.balances || [];
@@ -319,7 +318,7 @@ router.post("/trust-status", async (req, res, next) => {
       }
     });
 
-    await Promise.all(accountDataPromises);
+    await accountDataPromises;
 
     return success(res, { results });
   } catch (err) {
@@ -379,7 +378,7 @@ function normalizeSignerPayload(account) {
  *     }
  *   }
  */
-router.post("/signers", async (req, res, next) => {
+router.post("/signers", validateBody(schemas.accountSigners), async (req, res, next) => {
   try {
     const { addresses } = req.body || {};
 
@@ -430,25 +429,23 @@ router.post("/signers", async (req, res, next) => {
 
     const results = {};
 
-    await Promise.all(
-      addresses.map(async (address) => {
-        try {
-          const account = await server.loadAccount(address);
-          results[address] = normalizeSignerPayload(account);
-        } catch (err) {
-          if (err && err.response && err.response.status === 404) {
-            results[address] = {
-              error: {
-                type: "AccountNotFound",
-                message: `Account ${address} was not found on the Stellar ${NETWORK} network.`,
-              },
-            };
-            return;
-          }
-          throw err;
+    await mapLimit(addresses, UPSTREAM_CONCURRENCY, async (address) => {
+      try {
+        const account = await server.loadAccount(address);
+        results[address] = normalizeSignerPayload(account);
+      } catch (err) {
+        if (err && err.response && err.response.status === 404) {
+          results[address] = {
+            error: {
+              type: "AccountNotFound",
+              message: `Account ${address} was not found on the Stellar ${NETWORK} network.`,
+            },
+          };
+          return;
         }
-      }),
-    );
+        throw err;
+      }
+    });
 
     return success(res, { results });
   } catch (err) {
@@ -541,7 +538,7 @@ async function fetchTransactionCount(address) {
       cursor = records[records.length - 1].paging_token;
 
       if (records.length < 200) break;
-    } while (true); // eslint-disable-line no-constant-condition
+    } while (true);  
   } catch (err) {
     // Horizon 404 means account does not exist — return zeroed result
     if (err && err.response && err.response.status === 404) {
@@ -553,7 +550,7 @@ async function fetchTransactionCount(address) {
   return { count, firstTransactionAt, lastTransactionAt };
 }
 
-router.post("/transaction-counts", async (req, res, next) => {
+router.post("/transaction-counts", validateBody(schemas.transactionCounts), async (req, res, next) => {
   try {
     const { addresses } = req.body || {};
 

@@ -1,33 +1,18 @@
-# Build stage
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS dependencies
 
 WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 
-COPY package*.json ./
-RUN npm ci
+FROM node:22-alpine AS runtime
 
-COPY . .
-
-# Production stage
-FROM node:20-alpine AS production
-
+ENV NODE_ENV=production
 WORKDIR /app
-
-RUN addgroup -g 1001 -S nodejs && \
-    adduser -S stellarkit -u 1001
-
-COPY package*.json ./
-RUN npm ci --production && \
-    npm cache clean --force
-
-COPY --from=builder --chown=stellarkit:nodejs /app/src ./src
-COPY --from=builder --chown=stellarkit:nodejs /app/types ./types
-
-USER stellarkit
+COPY --from=dependencies --chown=node:node /app/node_modules ./node_modules
+COPY --chown=node:node package.json ./
+COPY --chown=node:node src ./src
+RUN chmod -R u=rX,go= /app
 
 EXPOSE 3000
-
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/health || exit 1
-
+USER node
 CMD ["node", "src/index.js"]
