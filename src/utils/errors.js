@@ -17,7 +17,7 @@ function isHorizonTimeoutError(err) {
 
   const code = err.code || (err.cause && err.cause.code);
   if (code === "ECONNABORTED" || code === "ETIMEDOUT") return true;
-  if (err.name === "AbortError") return true;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
 
   const msg = (err.message || "").toLowerCase();
   return msg.includes("timeout") || msg.includes("timed out");
