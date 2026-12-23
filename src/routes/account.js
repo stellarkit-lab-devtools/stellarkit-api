@@ -48,12 +48,13 @@ async function withHorizonTiming(req, fn) {
 
 const { buildAccountAgeResponse } = require("../utils/accountAge");
 const { parsePaginationParams } = require("../utils/pagination");
+const { selectFields } = require("../utils/selectFields");
 const { cacheKey: buildCacheKey, isFresh } = require("../utils/cacheKey");
 const { formatLedgerSequence } = require("../utils/formatLedgerSequence");
 
 
 const axios = require("axios");
-const { Asset, scValToNative, xdr } = require("@stellar/stellar-sdk");
+const { Asset, StrKey } = require("@stellar/stellar-sdk");
 const { normalizeAsset, normalizeAssetFromString } = require("../utils/asset");
 const { isNativeAsset, isNonNativeAsset } = require("../utils/assetHelpers");
 const {
@@ -135,6 +136,104 @@ function normalizeSignerType(type) {
   }
 
   return type || "unknown";
+}
+
+const LOW_THRESHOLD_OPERATIONS = new Set([
+  "allow_trust",
+  "bump_sequence",
+  "set_trust_line_flags",
+]);
+const KNOWN_OPERATION_TYPES = new Set([
+  ...LOW_THRESHOLD_OPERATIONS,
+  "account_merge",
+  "begin_sponsoring_future_reserves",
+  "change_trust",
+  "claim_claimable_balance",
+  "clawback",
+  "clawback_claimable_balance",
+  "create_account",
+  "create_claimable_balance",
+  "create_passive_sell_offer",
+  "end_sponsoring_future_reserves",
+  "extend_footprint_ttl",
+  "inflation",
+  "invoke_host_function",
+  "liquidity_pool_deposit",
+  "liquidity_pool_withdraw",
+  "manage_buy_offer",
+  "manage_data",
+  "manage_sell_offer",
+  "path_payment_strict_receive",
+  "path_payment_strict_send",
+  "payment",
+  "restore_footprint",
+  "revoke_sponsorship",
+  "set_options",
+]);
+const HIGH_THRESHOLD_SET_OPTIONS = new Set([
+  "masterWeight",
+  "master_weight",
+  "lowThreshold",
+  "low_threshold",
+  "medThreshold",
+  "med_threshold",
+  "mediumThreshold",
+  "medium_threshold",
+  "highThreshold",
+  "high_threshold",
+  "signer",
+]);
+
+function normalizeOperationType(type) {
+  return type
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/-/g, "_")
+    .toLowerCase();
+}
+
+function operationThresholdLevel(operation) {
+  const type = normalizeOperationType(operation.type);
+  if (!KNOWN_OPERATION_TYPES.has(type)) return null;
+  if (LOW_THRESHOLD_OPERATIONS.has(type)) return "low";
+  if (type === "account_merge") return "high";
+  if (type === "set_options") {
+    const options = operation.options && typeof operation.options === "object"
+      ? { ...operation, ...operation.options }
+      : operation;
+    if (
+      [...HIGH_THRESHOLD_SET_OPTIONS].some(
+        (key) =>
+          Object.prototype.hasOwnProperty.call(options, key) &&
+          options[key] !== null &&
+          options[key] !== undefined,
+      )
+    ) {
+      return "high";
+    }
+  }
+  return "medium";
+}
+
+function containsSecretOrSignature(value) {
+  if (typeof value === "string") {
+    return StrKey.isValidEd25519SecretSeed(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsSecretOrSignature);
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(
+      ([key, entry]) => /secret|signature/i.test(key) || containsSecretOrSignature(entry),
+    );
+  }
+  return false;
+}
+
+function sendAuthorizationCheckError(res, type, message) {
+  return res.status(400).json({
+    success: false,
+    error: { type, message },
+  });
 }
 
 function normalizeSigningKeysResponse(account) {
@@ -890,10 +989,10 @@ router.get("/:id/operations", async (req, res, next) => {
         operation.asset = isNativeAsset({ type: assetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.asset_code || null,
-              issuer: op.asset_issuer || null,
-              type: assetType,
-            };
+            code: op.asset_code || null,
+            issuer: op.asset_issuer || null,
+            type: assetType,
+          };
         operation.from = op.from;
         operation.to = op.to;
       }
@@ -912,24 +1011,24 @@ router.get("/:id/operations", async (req, res, next) => {
         operation.sourceMax = op.source_max;
         operation.from = op.from;
         operation.to = op.to;
-        
+
         const sourceAssetType = op.source_asset_type || "native";
         operation.sourceAsset = isNativeAsset({ type: sourceAssetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.source_asset_code || null,
-              issuer: op.source_asset_issuer || null,
-              type: sourceAssetType,
-            };
+            code: op.source_asset_code || null,
+            issuer: op.source_asset_issuer || null,
+            type: sourceAssetType,
+          };
 
         const assetType = op.asset_type || "native";
         operation.asset = isNativeAsset({ type: assetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.asset_code || null,
-              issuer: op.asset_issuer || null,
-              type: assetType,
-            };
+            code: op.asset_code || null,
+            issuer: op.asset_issuer || null,
+            type: assetType,
+          };
       }
 
       // Change trust operations
@@ -958,19 +1057,19 @@ router.get("/:id/operations", async (req, res, next) => {
         operation.buyingAsset = isNativeAsset({ type: buyingAssetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.buying_asset_code || null,
-              issuer: op.buying_asset_issuer || null,
-              type: buyingAssetType,
-            };
+            code: op.buying_asset_code || null,
+            issuer: op.buying_asset_issuer || null,
+            type: buyingAssetType,
+          };
 
         const sellingAssetType = op.selling_asset_type || "native";
         operation.sellingAsset = isNativeAsset({ type: sellingAssetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.selling_asset_code || null,
-              issuer: op.selling_asset_issuer || null,
-              type: sellingAssetType,
-            };
+            code: op.selling_asset_code || null,
+            issuer: op.selling_asset_issuer || null,
+            type: sellingAssetType,
+          };
       }
 
       // Account merge operations
@@ -1005,10 +1104,10 @@ router.get("/:id/operations", async (req, res, next) => {
         operation.asset = isNativeAsset({ type: assetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.asset_code || null,
-              issuer: op.asset_issuer || null,
-              type: assetType,
-            };
+            code: op.asset_code || null,
+            issuer: op.asset_issuer || null,
+            type: assetType,
+          };
       }
 
       if (type === "claim_claimable_balance") {
@@ -1091,6 +1190,26 @@ router.get("/:id/operations", async (req, res, next) => {
  *   }
  */
 router.get("/:id/payments", async (req, res, next) => {
+  // Define allowed fields for sparse fieldset selection
+  const ALLOWED_FIELDS = [
+    'paymentId',
+    'type',
+    'from',
+    'to',
+    'asset',
+    'asset.code',
+    'asset.issuer',
+    'asset.type',
+    'amount',
+    'sourceAsset',
+    'sourceAsset.code',
+    'sourceAsset.issuer',
+    'sourceAsset.type',
+    'sourceAmount',
+    'createdAt',
+    'transactionHash'
+  ];
+
   try {
     const { id } = req.params;
     if (req.originalUrl && req.originalUrl.includes("//")) {
@@ -1117,12 +1236,12 @@ router.get("/:id/payments", async (req, res, next) => {
     // page size matches the requested limit exactly even when some records are
     // filtered out.  This is consistent with how other filtered endpoints in
     // the project work (e.g. /trustlines).
-    const filterCode   = req.query.assetCode   ? String(req.query.assetCode).toUpperCase()   : null;
-    const filterIssuer = req.query.assetIssuer ? String(req.query.assetIssuer)               : null;
+    const filterCode = req.query.assetCode ? String(req.query.assetCode).toUpperCase() : null;
+    const filterIssuer = req.query.assetIssuer ? String(req.query.assetIssuer) : null;
 
     // Date filters — ISO 8601, validated below
     let startDate = null;
-    let endDate   = null;
+    let endDate = null;
     if (req.query.startDate !== undefined) {
       startDate = validateISODate(req.query.startDate, "startDate");
     }
@@ -1148,7 +1267,15 @@ router.get("/:id/payments", async (req, res, next) => {
       const cached = cacheService.get(cacheKey);
       if (cached) {
         res.set("X-Cache", "HIT");
-        return success(res, cached.data, { meta: cached.meta });
+
+        // Apply field selection to cached data
+        const filteredData = selectFields(
+          cached.data,
+          req.query.fields,
+          ALLOWED_FIELDS
+        );
+
+        return success(res, filteredData, { meta: cached.meta });
       }
     }
 
@@ -1175,7 +1302,7 @@ router.get("/:id/payments", async (req, res, next) => {
       if (startDate || endDate) {
         const createdAtDate = new Date(op.created_at);
         if (startDate && createdAtDate < startDate) continue;
-        if (endDate   && createdAtDate > endDate)   continue;
+        if (endDate && createdAtDate > endDate) continue;
       }
 
       // ── Resolve destination asset and amounts by operation type ──────────
@@ -1185,32 +1312,32 @@ router.get("/:id/payments", async (req, res, next) => {
       let from, to;
 
       if (op.type === "create_account") {
-        destAssetCode   = "XLM";
+        destAssetCode = "XLM";
         destAssetIssuer = null;
-        destAssetType   = "native";
-        amount          = op.starting_balance;
-        from            = op.funder;
-        to              = op.account;
+        destAssetType = "native";
+        amount = op.starting_balance;
+        from = op.funder;
+        to = op.account;
       } else if (op.type === "payment") {
-        destAssetCode   = op.asset_type === "native" ? "XLM" : (op.asset_code || "XLM");
-        destAssetIssuer = op.asset_type === "native" ? null  : (op.asset_issuer || null);
-        destAssetType   = op.asset_type || "native";
-        amount          = op.amount;
-        from            = op.from;
-        to              = op.to;
+        destAssetCode = op.asset_type === "native" ? "XLM" : (op.asset_code || "XLM");
+        destAssetIssuer = op.asset_type === "native" ? null : (op.asset_issuer || null);
+        destAssetType = op.asset_type || "native";
+        amount = op.amount;
+        from = op.from;
+        to = op.to;
       } else {
         // path_payment_strict_send / path_payment_strict_receive
-        destAssetCode   = op.asset_type === "native" ? "XLM" : (op.asset_code || "XLM");
-        destAssetIssuer = op.asset_type === "native" ? null  : (op.asset_issuer || null);
-        destAssetType   = op.asset_type || "native";
-        amount          = op.amount;
-        from            = op.from;
-        to              = op.to;
+        destAssetCode = op.asset_type === "native" ? "XLM" : (op.asset_code || "XLM");
+        destAssetIssuer = op.asset_type === "native" ? null : (op.asset_issuer || null);
+        destAssetType = op.asset_type || "native";
+        amount = op.amount;
+        from = op.from;
+        to = op.to;
 
-        const srcType   = op.source_asset_type || "native";
+        const srcType = op.source_asset_type || "native";
         sourceAsset = normalizeAsset(
           srcType === "native" ? "XLM" : (op.source_asset_code || "XLM"),
-          srcType === "native" ? null  : (op.source_asset_issuer || null),
+          srcType === "native" ? null : (op.source_asset_issuer || null),
           srcType,
         );
         sourceAmount = op.source_amount || op.source_max || null;
@@ -1220,30 +1347,30 @@ router.get("/:id/payments", async (req, res, next) => {
       if (filterCode) {
         // Check both destination and source asset (for path payments)
         const destMatch = destAssetCode === filterCode;
-        const srcMatch  = sourceAsset && sourceAsset.code === filterCode;
+        const srcMatch = sourceAsset && sourceAsset.code === filterCode;
         if (!destMatch && !srcMatch) continue;
 
         // If assetIssuer is also specified, narrow further
         if (filterIssuer) {
-          const destIssuerMatch = destMatch  && destAssetIssuer === filterIssuer;
-          const srcIssuerMatch  = srcMatch   && sourceAsset.issuer === filterIssuer;
+          const destIssuerMatch = destMatch && destAssetIssuer === filterIssuer;
+          const srcIssuerMatch = srcMatch && sourceAsset.issuer === filterIssuer;
           if (!destIssuerMatch && !srcIssuerMatch) continue;
         }
       }
 
       const item = {
-        paymentId:       op.id,
-        type:            op.type,
+        paymentId: op.id,
+        type: op.type,
         from,
         to,
-        asset:           normalizeAsset(destAssetCode, destAssetIssuer, destAssetType),
+        asset: normalizeAsset(destAssetCode, destAssetIssuer, destAssetType),
         amount,
-        createdAt:       toISOTimestamp(op.created_at),
+        createdAt: toISOTimestamp(op.created_at),
         transactionHash: op.transaction_hash,
       };
 
       if (sourceAsset !== undefined) {
-        item.sourceAsset  = sourceAsset;
+        item.sourceAsset = sourceAsset;
         item.sourceAmount = sourceAmount;
       }
 
@@ -1266,7 +1393,15 @@ router.get("/:id/payments", async (req, res, next) => {
     cacheService.set(cacheKey, payload, cacheTTL.payments);
 
     res.set("X-Cache", "MISS");
-    return success(res, payload.data, { meta: payload.meta });
+
+    // Apply field selection if requested
+    const filteredPayments = selectFields(
+      payments,
+      req.query.fields,
+      ALLOWED_FIELDS
+    );
+
+    return success(res, { payments: filteredPayments }, { meta: payload.meta });
   } catch (err) {
     handleAccountNotFound(err, next, req.params.id);
   }
@@ -1383,6 +1518,36 @@ router.get("/:id/funded-accounts", async (req, res, next) => {
  *   - 404: Account does not exist
  */
 router.get("/:id/trades", async (req, res, next) => {
+  // Define allowed fields for sparse fieldset selection
+  const ALLOWED_FIELDS = [
+    'id',
+    'tradeId',
+    'ledgerCloseTime',
+    'baseAsset',
+    'baseAsset.code',
+    'baseAsset.issuer',
+    'baseAsset.type',
+    'counterAsset',
+    'counterAsset.code',
+    'counterAsset.issuer',
+    'counterAsset.type',
+    'baseAmount',
+    'counterAmount',
+    'price',
+    'tradeType',
+    'offerId',
+    'selling',
+    'selling.code',
+    'selling.issuer',
+    'selling.type',
+    'buying',
+    'buying.code',
+    'buying.issuer',
+    'buying.type',
+    'soldAmount',
+    'boughtAmount'
+  ];
+
   try {
     const { id } = req.params;
     validateAccountId(id);
@@ -1421,7 +1586,15 @@ router.get("/:id/trades", async (req, res, next) => {
       const cached = cacheService.get(cacheKey);
       if (cached) {
         res.set("X-Cache", "HIT");
-        return success(res, cached);
+
+        // Apply field selection to cached data
+        const filteredData = selectFields(
+          cached,
+          req.query.fields,
+          ALLOWED_FIELDS
+        );
+
+        return success(res, filteredData);
       }
     }
 
@@ -1481,7 +1654,15 @@ router.get("/:id/trades", async (req, res, next) => {
 
     cacheService.set(cacheKey, { ...data, ...metadata }, cacheTTL.trades);
     res.set("X-Cache", "MISS");
-    return success(res, data, metadata);
+
+    // Apply field selection if requested
+    const filteredData = selectFields(
+      data,
+      req.query.fields,
+      ALLOWED_FIELDS
+    );
+
+    return success(res, filteredData, metadata);
   } catch (err) {
     handleAccountNotFound(err, next, req.params.id);
   }
@@ -1746,10 +1927,10 @@ router.get("/:id/signer-changes", async (req, res, next) => {
       const thresholds =
         type === "thresholds_updated"
           ? {
-              low: Number(effect.low_threshold ?? currentThresholds.low),
-              med: Number(effect.med_threshold ?? currentThresholds.med),
-              high: Number(effect.high_threshold ?? currentThresholds.high),
-            }
+            low: Number(effect.low_threshold ?? currentThresholds.low),
+            med: Number(effect.med_threshold ?? currentThresholds.med),
+            high: Number(effect.high_threshold ?? currentThresholds.high),
+          }
           : currentThresholds;
 
       return {
@@ -2190,15 +2371,15 @@ function normalizeEffect(eff) {
       sharesRedeemed: eff.shares_redeemed != null ? toSevenDecimalString(eff.shares_redeemed) : null,
       reservesReceived: Array.isArray(eff.reserves_received)
         ? eff.reserves_received.map((r) => ({
-            asset: normalizeEffectAsset(r),
-            amount: toSevenDecimalString(r.amount),
-          }))
+          asset: normalizeEffectAsset(r),
+          amount: toSevenDecimalString(r.amount),
+        }))
         : null,
       reservesDeposited: Array.isArray(eff.reserves_deposited)
         ? eff.reserves_deposited.map((r) => ({
-            asset: normalizeEffectAsset(r),
-            amount: toSevenDecimalString(r.amount),
-          }))
+          asset: normalizeEffectAsset(r),
+          amount: toSevenDecimalString(r.amount),
+        }))
         : null,
     };
   }
@@ -3111,96 +3292,96 @@ router.get("/:id", async (req, res, next) => {
     // Fetch live account data from Horizon. Concurrent misses (or ?fresh=true
     // requests) for the same account share a single upstream call.
     const data = await singleFlight(cacheKey, async () => {
-    const account = await withHorizonTiming(req, () => server.loadAccount(id));
+      const account = await withHorizonTiming(req, () => server.loadAccount(id));
 
-    // --- Balances -----------------------------------------------------------
-    // formatAccountBalances splits balances into the native XLM entry and
-    // all non-native asset trustlines, applying formatBalance() to each amount.
-    const { xlm, assets } = formatAccountBalances(account);
+      // --- Balances -----------------------------------------------------------
+      // formatAccountBalances splits balances into the native XLM entry and
+      // all non-native asset trustlines, applying formatBalance() to each amount.
+      const { xlm, assets } = formatAccountBalances(account);
 
-    // Raw XLM balance string needed for the spendable reserve calculation.
-    const xlmNativeEntry = (account.balances || []).find((b) => isNativeAsset(b));
-    const rawXlmBalance = parseFloat(xlmNativeEntry?.balance || "0");
+      // Raw XLM balance string needed for the spendable reserve calculation.
+      const xlmNativeEntry = (account.balances || []).find((b) => isNativeAsset(b));
+      const rawXlmBalance = parseFloat(xlmNativeEntry?.balance || "0");
 
-    // --- Reserve breakdown --------------------------------------------------
-    const baseReserve = 0.5; // 0.5 XLM per base reserve unit (protocol constant)
-    const STROOPS_PER_XLM = 10_000_000;
-    const accountReserve = 2 * baseReserve;
-    const subentryReserve = (account.subentry_count || 0) * baseReserve;
-    const totalLocked = accountReserve + subentryReserve;
+      // --- Reserve breakdown --------------------------------------------------
+      const baseReserve = 0.5; // 0.5 XLM per base reserve unit (protocol constant)
+      const STROOPS_PER_XLM = 10_000_000;
+      const accountReserve = 2 * baseReserve;
+      const subentryReserve = (account.subentry_count || 0) * baseReserve;
+      const totalLocked = accountReserve + subentryReserve;
 
-    const toXLM = (xlmVal) => xlmVal.toFixed(7);
-    const toStroops = (xlmVal) => Math.round(xlmVal * STROOPS_PER_XLM);
+      const toXLM = (xlmVal) => xlmVal.toFixed(7);
+      const toStroops = (xlmVal) => Math.round(xlmVal * STROOPS_PER_XLM);
 
-    // --- Signers ------------------------------------------------------------
-    // Normalise every signer type to a canonical string value and always
-    // include sponsoredBy (null when absent) for a consistent shape.
-    const signers = (account.signers || []).map((s) => ({
-      key: s.key,
-      weight: Number(s.weight) || 0,
-      type: normalizeSignerType(s.type),
-      sponsoredBy: s.sponsor || s.sponsored_by || null,
-    }));
+      // --- Signers ------------------------------------------------------------
+      // Normalise every signer type to a canonical string value and always
+      // include sponsoredBy (null when absent) for a consistent shape.
+      const signers = (account.signers || []).map((s) => ({
+        key: s.key,
+        weight: Number(s.weight) || 0,
+        type: normalizeSignerType(s.type),
+        sponsoredBy: s.sponsor || s.sponsored_by || null,
+      }));
 
-    // --- Thresholds ---------------------------------------------------------
-    // Map Horizon snake_case threshold keys to camelCase for consistency with
-    // the rest of the StellarKit response surface.
-    const thresholds = {
-      lowThreshold: account.thresholds?.low_threshold ?? 0,
-      medThreshold: account.thresholds?.med_threshold ?? 0,
-      highThreshold: account.thresholds?.high_threshold ?? 0,
-    };
+      // --- Thresholds ---------------------------------------------------------
+      // Map Horizon snake_case threshold keys to camelCase for consistency with
+      // the rest of the StellarKit response surface.
+      const thresholds = {
+        lowThreshold: account.thresholds?.low_threshold ?? 0,
+        medThreshold: account.thresholds?.med_threshold ?? 0,
+        highThreshold: account.thresholds?.high_threshold ?? 0,
+      };
 
-    // --- Flags --------------------------------------------------------------
-    // Horizon returns booleans under snake_case keys; map to camelCase and
-    // ensure every flag is always present (false when absent from Horizon).
-    const rawFlags = account.flags || {};
-    const flags = {
-      authRequired: rawFlags.auth_required === true,
-      authRevocable: rawFlags.auth_revocable === true,
-      authImmutable: rawFlags.auth_immutable === true,
-      clawbackEnabled: rawFlags.auth_clawback_enabled === true,
-    };
+      // --- Flags --------------------------------------------------------------
+      // Horizon returns booleans under snake_case keys; map to camelCase and
+      // ensure every flag is always present (false when absent from Horizon).
+      const rawFlags = account.flags || {};
+      const flags = {
+        authRequired: rawFlags.auth_required === true,
+        authRevocable: rawFlags.auth_revocable === true,
+        authImmutable: rawFlags.auth_immutable === true,
+        clawbackEnabled: rawFlags.auth_clawback_enabled === true,
+      };
 
-    const accountData = {
-      accountId: account.id,
-      sequence: account.sequence,
-      subentryCount: account.subentry_count,
-      xlm,
-      assets,
-      assetCount: assets.length,
-      signers,
-      thresholds,
-      flags,
-      homeDomain: account.home_domain || null,
-      lastModifiedLedger: account.last_modified_ledger,
-      reserveBreakdown: {
-        baseReserve: {
-          xlm: toXLM(baseReserve),
-          stroops: toStroops(baseReserve),
+      const accountData = {
+        accountId: account.id,
+        sequence: account.sequence,
+        subentryCount: account.subentry_count,
+        xlm,
+        assets,
+        assetCount: assets.length,
+        signers,
+        thresholds,
+        flags,
+        homeDomain: account.home_domain || null,
+        lastModifiedLedger: account.last_modified_ledger,
+        reserveBreakdown: {
+          baseReserve: {
+            xlm: toXLM(baseReserve),
+            stroops: toStroops(baseReserve),
+          },
+          accountReserve: {
+            xlm: toXLM(accountReserve),
+            stroops: toStroops(accountReserve),
+          },
+          subentryReserve: {
+            xlm: toXLM(subentryReserve),
+            stroops: toStroops(subentryReserve),
+          },
+          totalLocked: {
+            xlm: toXLM(totalLocked),
+            stroops: toStroops(totalLocked),
+          },
+          spendable: {
+            xlm: toXLM(rawXlmBalance - totalLocked),
+            stroops: toStroops(rawXlmBalance - totalLocked),
+          },
         },
-        accountReserve: {
-          xlm: toXLM(accountReserve),
-          stroops: toStroops(accountReserve),
-        },
-        subentryReserve: {
-          xlm: toXLM(subentryReserve),
-          stroops: toStroops(subentryReserve),
-        },
-        totalLocked: {
-          xlm: toXLM(totalLocked),
-          stroops: toStroops(totalLocked),
-        },
-        spendable: {
-          xlm: toXLM(rawXlmBalance - totalLocked),
-          stroops: toStroops(rawXlmBalance - totalLocked),
-        },
-      },
-    };
+      };
 
-    // Cache the normalised response
-    cacheService.set(cacheKey, accountData, CACHE_TTL_ACCOUNT);
-    return accountData;
+      // Cache the normalised response
+      cacheService.set(cacheKey, accountData, CACHE_TTL_ACCOUNT);
+      return accountData;
     });
 
     res.set("X-Cache", "MISS");
@@ -4555,7 +4736,7 @@ router.get("/:id/balance-velocity", async (req, res, next) => {
     let reachedOlderHistory = false;
     let cursor;
 
-    for (;;) {
+    for (; ;) {
       let query = server.payments().forAccount(id).limit(200).order("desc");
       if (cursor) query = query.cursor(cursor);
 
@@ -4763,7 +4944,7 @@ router.get("/:id/net-flow", async (req, res, next) => {
     const flowMap = {};
     let cursor;
 
-    for (;;) {
+    for (; ;) {
       let query = server.payments().forAccount(id).limit(200).order("asc");
       if (cursor) query = query.cursor(cursor);
 
@@ -4964,7 +5145,7 @@ router.get("/:id/asset-received-summary", async (req, res, next) => {
     const receivedByAsset = new Map();
     let cursor;
 
-    for (;;) {
+    for (; ;) {
       let query = server.payments().forAccount(id).limit(200).order("asc");
       if (cursor) query = query.cursor(cursor);
 
@@ -5073,7 +5254,7 @@ router.get("/:id/asset-sent-summary", async (req, res, next) => {
     const sentByAsset = new Map();
     let cursor;
 
-    for (;;) {
+    for (; ;) {
       let query = server.payments().forAccount(id).limit(200).order("asc");
       if (cursor) query = query.cursor(cursor);
 
@@ -5583,7 +5764,7 @@ router.get("/:id/liquidity-contribution", async (req, res, next) => {
     // Calculate impermanent loss percentage
     const totalDepositedXLM = parseStellarAmount(Math.round(totalDepositedStroops));
     const totalCurrentValueXLM = parseStellarAmount(Math.round(totalCurrentValueStroops));
-    const impermanentLossPercent = 
+    const impermanentLossPercent =
       parseFloat(totalDepositedXLM) > 0
         ? ((parseFloat(totalCurrentValueXLM) - parseFloat(totalDepositedXLM)) / parseFloat(totalDepositedXLM) * 100)
         : 0;
@@ -5599,6 +5780,83 @@ router.get("/:id/liquidity-contribution", async (req, res, next) => {
     };
 
     cacheService.set(cacheKey, data, cacheTTL.liquidityContribution);
+    res.set("X-Cache", "MISS");
+    return success(res, data);
+  } catch (err) {
+    handleAccountNotFound(err, next, req.params.id);
+  }
+});
+
+/**
+ * GET /account/:id/token-holdings
+ *
+ * Returns the account's non-native asset balances (token holdings) with
+ * issuer metadata resolved from stellar.toml where available.  This is the
+ * asset-only view that a portfolio tracker needs — native XLM is excluded.
+ *
+ * Each entry includes:
+ *   asset        — { code, issuer, type }
+ *   balance      — seven-decimal string
+ *   limit        — trustline limit (seven-decimal string)
+ *   isAuthorized — boolean | null
+ *   toml         — resolved TOML metadata (name, desc, image) or null
+ *
+ * Cached for CACHE_TTL_ASSET_MS (default 30 s). ?fresh=true bypasses cache.
+ * Returns 404 when the account does not exist.
+ */
+router.get("/:id/token-holdings", async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    validateAccountId(id);
+
+    const fresh = req.query.fresh === true || req.query.fresh === "true";
+    const cacheKey = `token-holdings:${id}`;
+
+    if (!fresh) {
+      const cached = cacheService.get(cacheKey);
+      if (cached) {
+        res.set("X-Cache", "HIT");
+        return success(res, cached);
+      }
+    }
+
+    const account = await withHorizonTiming(req, () => server.loadAccount(id));
+    const formatted = formatAccountBalances(account);
+
+    const holdings = await Promise.all(
+      (formatted.assets || []).map(async (a) => {
+        let toml = null;
+        try {
+          if (a.asset.issuer) {
+            const result = await fetchStellarTomlResult(a.asset.issuer);
+            if (result && result.parsed) {
+              const t = normaliseStellarToml(result.parsed);
+              toml = {
+                name: t?.name || null,
+                desc: t?.desc || null,
+                image: t?.image || null,
+              };
+            }
+          }
+        } catch (_) {
+          // TOML resolution is best-effort.
+        }
+        return {
+          asset: {
+            code: a.asset.code,
+            issuer: a.asset.issuer,
+            type: a.asset.type,
+          },
+          balance: a.balance,
+          limit: a.limit,
+          isAuthorized: a.isAuthorized,
+          toml,
+        };
+      }),
+    );
+
+    const data = { accountId: id, holdings, count: holdings.length };
+    cacheService.set(cacheKey, data, cacheTTL.asset);
     res.set("X-Cache", "MISS");
     return success(res, data);
   } catch (err) {
@@ -7131,6 +7389,7 @@ router.get("/:id/trustline-health", async (req, res, next) => {
  *   - order  ("asc" | "desc", default: "desc")
  *   - type   (string, optional) — filter to transactions containing the given operation type
  *            e.g. ?type=payment, ?type=change_trust, ?type=create_account
+ *   - fields (string, optional) — comma-separated list of fields to return (e.g., "hash,createdAt,fee.charged")
  *
  * Returns 400 if an unrecognised operation type is supplied, along with a list of valid types.
  * Omitting the param returns all transactions.
@@ -7138,8 +7397,34 @@ router.get("/:id/trustline-health", async (req, res, next) => {
  * @example
  *   GET /account/:id/transactions?type=payment&limit=20
  *   GET /account/:id/transactions?type=change_trust&order=asc
+ *   GET /account/:id/transactions?fields=hash,createdAt,ledger
  */
 router.get("/:id/transactions", async (req, res, next) => {
+  // Define allowed fields for sparse fieldset selection
+  const ALLOWED_FIELDS = [
+    'id',
+    'hash',
+    'ledger',
+    'createdAt',
+    'sourceAccount',
+    'fee',
+    'fee.charged',
+    'fee.chargedInXLM',
+    'fee.max',
+    'fee.maxInXLM',
+    'fee.account',
+    'feeSummary',
+    'feeSummary.chargedInStroops',
+    'feeSummary.chargedInXLM',
+    'feeSummary.perOperationInStroops',
+    'feeSummary.perOperationInXLM',
+    'operationCount',
+    'memoType',
+    'memo',
+    'successful',
+    'envelopeXdr',
+    'operations'
+  ];
   try {
     const { id } = req.params;
     validateAccountId(id);
@@ -7172,7 +7457,15 @@ router.get("/:id/transactions", async (req, res, next) => {
       const cached = cacheService.get(cacheKey);
       if (cached) {
         res.set("X-Cache", "HIT");
-        return success(res, cached);
+
+        // Apply field selection to cached data
+        const filteredData = selectFields(
+          { items: cached.items },
+          req.query.fields,
+          ALLOWED_FIELDS
+        );
+
+        return success(res, { ...cached, items: filteredData.items });
       }
     }
 
@@ -7285,7 +7578,15 @@ router.get("/:id/transactions", async (req, res, next) => {
       cacheService.set(cacheKey, typedData, cacheTTL.accountTransactions);
 
       res.set("X-Cache", "MISS");
-      return success(res, typedData);
+
+      // Apply field selection if requested
+      const filteredData = selectFields(
+        { items: typedData.items },
+        req.query.fields,
+        ALLOWED_FIELDS
+      );
+
+      return success(res, { ...typedData, items: filteredData.items });
     }
 
     // No ?type= filter — standard paginated transaction history
@@ -7309,7 +7610,15 @@ router.get("/:id/transactions", async (req, res, next) => {
     cacheService.set(cacheKey, data, cacheTTL.accountTransactions);
 
     res.set("X-Cache", "MISS");
-    return success(res, data);
+
+    // Apply field selection if requested
+    const filteredData = selectFields(
+      { items: data.items },
+      req.query.fields,
+      ALLOWED_FIELDS
+    );
+
+    return success(res, { ...data, items: filteredData.items });
   } catch (err) {
     handleAccountNotFound(err, next, req.params.id);
   }
@@ -8207,43 +8516,169 @@ router.get("/:id/offers-summary", async (req, res, next) => {
   }
 });
 
-const HEATMAP_DAY_NAMES = [
-  "sunday",
-  "monday",
-  "tuesday",
-  "wednesday",
-  "thursday",
-  "friday",
-  "saturday",
-];
+router.post("/:id/authorization-check", async (req, res, next) => {
+  const { id } = req.params;
+  const body = req.body;
 
-const ACTIVITY_HEATMAP_PAGE_SIZE = 200;
-const ACTIVITY_HEATMAP_MAX_PAGES = 10;
+  if (
+    StrKey.isValidEd25519SecretSeed(id) ||
+    containsSecretOrSignature(body)
+  ) {
+    return sendAuthorizationCheckError(
+      res,
+      "SensitiveInputNotAccepted",
+      "Provide public keys only; secret keys and signatures are not accepted.",
+    );
+  }
 
-/**
- * GET /account/:id/activity-heatmap?days=30
- *
- * Returns a 7x24 matrix of transaction counts by day of week and hour of day
- * (UTC), computed from the account's recent transaction history.
- *
- * Query params:
- *   - days (integer, default: 30) — lookback window in days
- *
- * Response shape:
- *   {
- *     accountId,
- *     heatmap: { monday: [24 numbers], ..., sunday: [24 numbers] },
- *     peakDay: string | null,
- *     peakHour: number | null,
- *     totalAnalysed: number
- *   }
- *
- * Returns 404 when the account does not exist.
- *
- * @example
- * GET /account/GABC.../activity-heatmap?days=7
- */
-router.get("/:id/activity-heatmap", async (req, res, next) => {
+  try {
+    validateAccountId(id);
+  } catch {
+    return sendAuthorizationCheckError(
+      res,
+      "InvalidAccountId",
+      "The account ID must be a valid Stellar public key.",
+    );
+  }
+
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    !Array.isArray(body.signers) ||
+    !Array.isArray(body.operations) ||
+    body.operations.length === 0
+  ) {
+    return sendAuthorizationCheckError(
+      res,
+      "InvalidAuthorizationCheck",
+      "Request body must include signers and at least one operation.",
+    );
+  }
+
+  const uniqueSigners = [];
+  const seenSigners = new Set();
+  for (const key of body.signers) {
+    if (typeof key !== "string" || !StrKey.isValidEd25519PublicKey(key)) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidPublicKey",
+        "signers must contain only valid Stellar public keys.",
+      );
+    }
+    if (!seenSigners.has(key)) {
+      uniqueSigners.push(key);
+      seenSigners.add(key);
+    }
+  }
+
+  const operationInputs = [];
+  for (const operation of body.operations) {
+    if (
+      !operation ||
+      typeof operation !== "object" ||
+      Array.isArray(operation) ||
+      typeof operation.type !== "string"
+    ) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidOperation",
+        "Each operation must be an object with a supported type.",
+      );
+    }
+    if (
+      operation.options !== undefined &&
+      (!operation.options || typeof operation.options !== "object" || Array.isArray(operation.options))
+    ) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidOperation",
+        "set_options options must be an object.",
+      );
+    }
+
+    const operationSources = [
+      operation.source,
+      operation.sourceAccount,
+      operation.source_account,
+    ].filter((source) => source !== undefined && source !== null);
+    if (operationSources.some((source) => source !== id)) {
+      return sendAuthorizationCheckError(
+        res,
+        "DifferentOperationSource",
+        "Operations with a different source account are not supported; use the authorization-check endpoint for that source account.",
+      );
+    }
+
+    const thresholdLevel = operationThresholdLevel(operation);
+    if (!thresholdLevel) {
+      return sendAuthorizationCheckError(
+        res,
+        "UnsupportedOperation",
+        "An operation has an unsupported Stellar operation type.",
+      );
+    }
+    operationInputs.push({
+      type: normalizeOperationType(operation.type),
+      sourceAccount: id,
+      thresholdLevel,
+    });
+  }
+
+  try {
+    const account = await server.loadAccount(id);
+    const signersByKey = new Map(
+      (account.signers || []).map((signer) => [signer.key, Number(signer.weight) || 0]),
+    );
+    const matchedSigners = [];
+    const ignoredKeys = [];
+    for (const key of uniqueSigners) {
+      if (signersByKey.has(key)) {
+        matchedSigners.push({ key, weight: signersByKey.get(key) });
+      } else {
+        ignoredKeys.push(key);
+      }
+    }
+
+    const thresholds = {
+      low: Number(account.thresholds?.low_threshold ?? 0),
+      medium: Number(account.thresholds?.med_threshold ?? 0),
+      high: Number(account.thresholds?.high_threshold ?? 0),
+    };
+    const suppliedWeight = matchedSigners.reduce(
+      (total, signer) => total + signer.weight,
+      0,
+    );
+    const hasNonZeroSigner = matchedSigners.some((signer) => signer.weight > 0);
+    const evaluatedOperations = operationInputs.map((operation) => {
+      const requiredWeight = thresholds[operation.thresholdLevel];
+      return {
+        ...operation,
+        requiredWeight,
+        suppliedWeight,
+        authorized: suppliedWeight >= requiredWeight && hasNonZeroSigner,
+      };
+    });
+    const requiredWeight = Math.max(
+      ...evaluatedOperations.map((operation) => operation.requiredWeight),
+    );
+
+    return success(res, {
+      accountId: id,
+      authorized: suppliedWeight >= requiredWeight && hasNonZeroSigner,
+      requiredWeight,
+      suppliedWeight,
+      thresholds,
+      operations: evaluatedOperations,
+      matchedSigners,
+      ignoredKeys,
+    });
+  } catch (err) {
+    handleAccountNotFound(err, next, id);
+  }
+});
+
+router.post("/:id/multisig-plan", async (req, res, next) => {
   try {
     const { id } = req.params;
     validateAccountId(id);
@@ -8515,10 +8950,10 @@ router.get("/:id/funding-history", async (req, res, next) => {
         asset = isNativeAsset({ type: assetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.asset_code || null,
-              issuer: op.asset_issuer || null,
-              type: assetType,
-            };
+            code: op.asset_code || null,
+            issuer: op.asset_issuer || null,
+            type: assetType,
+          };
         if (!firstFundedAt) firstFundedAt = op.created_at;
       } else if (
         (op.type === "path_payment_strict_receive" || op.type === "path_payment_strict_send") &&
@@ -8530,10 +8965,10 @@ router.get("/:id/funding-history", async (req, res, next) => {
         asset = isNativeAsset({ type: assetType })
           ? { code: "XLM", issuer: null, type: "native" }
           : {
-              code: op.asset_code || null,
-              issuer: op.asset_issuer || null,
-              type: assetType,
-            };
+            code: op.asset_code || null,
+            issuer: op.asset_issuer || null,
+            type: assetType,
+          };
         if (!firstFundedAt) firstFundedAt = op.created_at;
       }
 
@@ -8901,13 +9336,13 @@ router.get("/:id/fee-spending", async (req, res, next) => {
     let cursor;
 
     // Paginate through transactions
-    for (;;) {
+    for (; ;) {
       let query = server
         .transactions()
         .forAccount(id)
         .limit(200)
         .order("desc");
-      
+
       if (cursor) query = query.cursor(cursor);
 
       const page = await withHorizonTiming(req, () => query.call());
@@ -8918,7 +9353,7 @@ router.get("/:id/fee-spending", async (req, res, next) => {
       for (const tx of records) {
         const createdAt = new Date(tx.created_at).getTime();
         if (Number.isNaN(createdAt)) continue;
-        
+
         // Stop if we've gone past the time window
         if (createdAt < windowStart) {
           cursor = null; // Signal we're done
@@ -9244,6 +9679,277 @@ const DATA_ENTRY_HISTORY_CACHE_TTL = 60; // seconds
  *   GET /account/GABC.../data-entry-history?key=settings&limit=100
  *   GET /account/GABC.../data-entry-history?decoded=false
  */
+// ---------------------------------------------------------------------------
+// Long-poll change feed (GET /account/:id/changes)
+// ---------------------------------------------------------------------------
+
+const LONGPOLL_DEFAULT_POLL_INTERVAL_MS = 2000;
+const LONGPOLL_JITTER_RATIO = 0.2;
+
+function parseLongPollPositiveInt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+    return null;
+  }
+  return parsed;
+}
+
+function getLongPollConfig() {
+  const maxWaitRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_WAIT_SECONDS,
+    25,
+  );
+  const maxPerIpRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_PER_IP,
+    5,
+  );
+  const maxTotalRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_TOTAL,
+    200,
+  );
+  return {
+    maxWaitSeconds: maxWaitRaw === null ? 25 : maxWaitRaw,
+    maxPerIp: maxPerIpRaw === null ? 5 : maxPerIpRaw,
+    maxTotal: maxTotalRaw === null ? 200 : maxTotalRaw,
+  };
+}
+
+// In-process counters for concurrent long-poll requests.
+const longPollActiveByIp = new Map();
+let longPollActiveTotal = 0;
+
+function longPollClientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.length > 0) {
+    return forwarded.split(",")[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+function acquireLongPollSlot(ip, config) {
+  const currentForIp = longPollActiveByIp.get(ip) || 0;
+  if (currentForIp >= config.maxPerIp || longPollActiveTotal >= config.maxTotal) {
+    return false;
+  }
+  longPollActiveByIp.set(ip, currentForIp + 1);
+  longPollActiveTotal += 1;
+  return true;
+}
+
+function releaseLongPollSlot(ip) {
+  const currentForIp = longPollActiveByIp.get(ip) || 0;
+  if (currentForIp <= 1) {
+    longPollActiveByIp.delete(ip);
+  } else {
+    longPollActiveByIp.set(ip, currentForIp - 1);
+  }
+  if (longPollActiveTotal > 0) longPollActiveTotal -= 1;
+}
+
+function longPollSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      resolve();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function longPollJitteredInterval() {
+  const jitter =
+    LONGPOLL_DEFAULT_POLL_INTERVAL_MS * LONGPOLL_JITTER_RATIO * (Math.random() * 2 - 1);
+  return Math.max(250, Math.round(LONGPOLL_DEFAULT_POLL_INTERVAL_MS + jitter));
+}
+
+/**
+ * GET /account/:id/changes
+ *
+ * Long-poll change feed. Returns effects for the account that occurred after
+ * ?cursor=, in ascending order, normalised like the effects endpoint.
+ *
+ * Query params:
+ *   - cursor (string, optional) — effect paging token to resume from; "now"
+ *     returns an empty change list plus the latest cursor.
+ *   - wait   (integer seconds, default 0, capped by LONGPOLL_MAX_WAIT_SECONDS)
+ *
+ * Response: { changes, nextCursor, waited }
+ */
+router.get("/:id/changes", async (req, res, next) => {
+  const { id } = req.params;
+  let slotAcquired = false;
+  let clientIp = null;
+
+  try {
+    validateAccountId(id);
+
+    // Long-polls must never be served from cache and must not be cut short by
+    // the global request-timeout middleware.
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.set("Pragma", "no-cache");
+    res.set("Expires", "0");
+    req.skipRequestTimeout = true;
+    req.isLongPoll = true;
+
+    const config = getLongPollConfig();
+
+    const rawWait = req.query.wait;
+    let waitSeconds = 0;
+    if (rawWait !== undefined && rawWait !== "") {
+      const parsedWait = Number(rawWait);
+      if (!Number.isFinite(parsedWait) || parsedWait < 0) {
+        const err = new Error(
+          "Query parameter 'wait': must be a non-negative number of seconds.",
+        );
+        err.isValidation = true;
+        err.status = 400;
+        err.field = "wait";
+        err.receivedValue = String(rawWait);
+        err.expectedFormat = "non-negative integer (seconds)";
+        throw err;
+      }
+      waitSeconds = Math.min(Math.floor(parsedWait), config.maxWaitSeconds);
+    }
+
+    const rawCursor = req.query.cursor;
+    let cursor = null;
+    let cursorIsNow = false;
+    if (rawCursor !== undefined && rawCursor !== "") {
+      const cursorStr = String(rawCursor);
+      if (cursorStr.toLowerCase() === "now") {
+        cursorIsNow = true;
+      } else if (!/^[0-9]+(-[0-9]+)?$/.test(cursorStr)) {
+        const err = new Error(
+          "Query parameter 'cursor': must be a valid effect paging token or 'now'.",
+        );
+        err.isValidation = true;
+        err.status = 400;
+        err.field = "cursor";
+        err.receivedValue = cursorStr;
+        err.expectedFormat = "effect paging token or 'now'";
+        throw err;
+      } else {
+        cursor = cursorStr;
+      }
+    }
+
+    clientIp = longPollClientIp(req);
+    if (!acquireLongPollSlot(clientIp, config)) {
+      const err = new Error("Too many concurrent long-poll requests.");
+      err.status = 429;
+      err.type = "TooManyLongPolls";
+      err.code = "TooManyLongPolls";
+      return res.status(429).json({
+        success: false,
+        error: {
+          type: "TooManyLongPolls",
+          code: "TooManyLongPolls",
+          message: err.message,
+        },
+      });
+    }
+    slotAcquired = true;
+
+    // Verify the account exists before waiting.
+    await withHorizonTiming(req, () => server.loadAccount(id));
+
+    const startedAt = Date.now();
+    const deadline = startedAt + waitSeconds * 1000;
+
+    const abortController = new AbortController();
+    let disconnected = false;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        disconnected = true;
+        abortController.abort();
+      }
+    };
+    req.on("aborted", onClose);
+    res.on("close", onClose);
+
+    const fetchLatestCursor = async () => {
+      const page = await withHorizonTiming(req, () =>
+        server.effects().forAccount(id).order("desc").limit(1).call(),
+      );
+      const latest = (page.records || [])[0];
+      return latest ? latest.paging_token : null;
+    };
+
+    if (cursorIsNow) {
+      const latestCursor = await fetchLatestCursor();
+      req.off("aborted", onClose);
+      res.off("close", onClose);
+      return success(res, {
+        changes: [],
+        nextCursor: latestCursor,
+        waited: Date.now() - startedAt,
+      });
+    }
+
+    let changes = [];
+    let nextCursor = cursor;
+
+    const pollOnce = async () => {
+      let query = server.effects().forAccount(id).order("asc").limit(200);
+      if (cursor) query = query.cursor(cursor);
+      const page = await withHorizonTiming(req, () => query.call());
+      const records = page.records || [];
+      if (records.length > 0) {
+        changes = records.map((effect) => normalizeEffect(effect));
+        nextCursor = records[records.length - 1].paging_token;
+      }
+      return records.length > 0;
+    };
+
+    // Immediate first poll so changes already present are returned without delay.
+    let found = await pollOnce();
+
+    while (!found && !disconnected && Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const sleepMs = Math.min(longPollJitteredInterval(), remaining);
+      await longPollSleep(sleepMs, abortController.signal);
+      if (disconnected || abortController.signal.aborted) break;
+      if (Date.now() >= deadline) break;
+      found = await pollOnce();
+    }
+
+    req.off("aborted", onClose);
+    res.off("close", onClose);
+
+    if (disconnected) {
+      return;
+    }
+
+    return success(res, {
+      changes,
+      nextCursor,
+      waited: Date.now() - startedAt,
+    });
+  } catch (err) {
+    if (err && err.isValidation) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: err.type || "ValidationError",
+          message: err.message,
+        },
+      });
+    }
+    handleAccountNotFound(err, next, id);
+  } finally {
+    if (slotAcquired && clientIp !== null) {
+      releaseLongPollSlot(clientIp);
+    }
+  }
+});
+
 router.get("/:id/data-entry-history", async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -9609,6 +10315,155 @@ router.get("/:id/claimable-balance-eligibility", async (req, res, next) => {
 });
 
 /**
+ * GET /account/:id/can-trust/:assetCode/:assetIssuer
+ *
+ * Answers whether an account can open a trustline for a given asset right now,
+ * and what would happen next (issuer authorisation, revocability, clawback).
+ *
+ * Blockers:
+ *   - issuer_missing       — the issuer account does not exist on the network
+ *   - already_trusted      — the account already holds a trustline for the asset
+ *   - insufficient_reserve — spendable XLM is below one base reserve plus the fee
+ *   - subentry_limit       — the account already has 1000 subentries
+ *
+ * Warnings:
+ *   - issuer_must_authorize — the issuer has AUTH_REQUIRED set
+ *   - issuer_can_revoke     — the issuer has AUTH_REVOCABLE set
+ *   - clawback_enabled      — the issuer has AUTH_CLAWBACK_ENABLED set
+ *
+ * Returns 400 for a native asset or an invalid asset code/issuer, and 404 when
+ * the account does not exist.
+ *
+ * @example
+ *   GET /account/GABC.../can-trust/USDC/GA5Z...
+ */
+const MAX_SUBENTRIES = 1000;
+
+router.get("/:id/can-trust/:assetCode/:assetIssuer", async (req, res, next) => {
+  try {
+    const { id, assetCode, assetIssuer } = req.params;
+    validateAccountId(id);
+
+    const code = String(assetCode || "").trim();
+    const issuer = String(assetIssuer || "").trim();
+
+    if (
+      code.toLowerCase() === "xlm" ||
+      code.toLowerCase() === "native" ||
+      issuer.toLowerCase() === "native"
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: "Native assets cannot be trusted; a trustline is not required for XLM.",
+        },
+      });
+    }
+
+    validateAssetCode(code);
+    validateAccountId(issuer);
+
+    const account = await withHorizonTiming(req, () => server.loadAccount(id));
+
+    // Latest ledger supplies the current base reserve.
+    let baseReserveStroops = 5000000;
+    try {
+      const ledgers = await withHorizonTiming(req, () =>
+        server.ledgers().order("desc").limit(1).call(),
+      );
+      const latest = ledgers && ledgers.records && ledgers.records[0];
+      if (latest && latest.base_reserve_in_stroops !== undefined) {
+        baseReserveStroops = Number(latest.base_reserve_in_stroops);
+      } else if (latest && latest.base_reserve !== undefined) {
+        baseReserveStroops = Math.round(Number(latest.base_reserve) * 1e7);
+      }
+    } catch (_) {
+      // Fall back to the protocol default base reserve.
+    }
+
+    // Base fee (in stroops) for the change_trust operation.
+    let baseFeeStroops = 100;
+    try {
+      const feeStats = await withHorizonTiming(req, () => server.feeStats());
+      const fee = Number(
+        feeStats && feeStats.last_ledger_base_fee !== undefined
+          ? feeStats.last_ledger_base_fee
+          : feeStats && feeStats.base_fee,
+      );
+      if (Number.isFinite(fee) && fee > 0) baseFeeStroops = fee;
+    } catch (_) {
+      // Fall back to the protocol default base fee.
+    }
+
+    const nativeBalance = (account.balances || []).find((b) => isNativeAsset(b));
+    const totalXlmStroops = nativeBalance
+      ? Math.round(Number(nativeBalance.balance || 0) * 1e7)
+      : 0;
+    const sellingLiabilitiesStroops = nativeBalance
+      ? Math.round(Number(nativeBalance.selling_liabilities || 0) * 1e7)
+      : 0;
+
+    const subentryCount = Number(account.subentry_count || 0);
+    // An account holds two base reserves (itself + the account entry).
+    const minimumReserveStroops =
+      baseReserveStroops * 2 + baseReserveStroops * subentryCount;
+    const spendableStroops = Math.max(
+      0,
+      totalXlmStroops - sellingLiabilitiesStroops - minimumReserveStroops,
+    );
+
+    const requiredStroops = baseReserveStroops + baseFeeStroops;
+
+    const blockers = [];
+
+    // Issuer must exist.
+    let issuerAccount = null;
+    try {
+      issuerAccount = await withHorizonTiming(req, () => server.loadAccount(issuer));
+    } catch (err) {
+      if (err && err.response && err.response.status === 404) {
+        issuerAccount = null;
+      } else if (err && err.isAccountNotFound) {
+        issuerAccount = null;
+      } else {
+        throw err;
+      }
+    }
+    if (!issuerAccount) blockers.push("issuer_missing");
+
+    // Already trusted?
+    const alreadyTrusted = (account.balances || []).some(
+      (b) =>
+        isNonNativeAsset(b) &&
+        String(b.asset_code || "").toUpperCase() === code.toUpperCase() &&
+        b.asset_issuer === issuer,
+    );
+    if (alreadyTrusted) blockers.push("already_trusted");
+
+    if (spendableStroops < requiredStroops) blockers.push("insufficient_reserve");
+    if (subentryCount >= MAX_SUBENTRIES) blockers.push("subentry_limit");
+
+    const warnings = [];
+    const issuerFlags = (issuerAccount && issuerAccount.flags) || {};
+    if (issuerFlags.auth_required) warnings.push("issuer_must_authorize");
+    if (issuerFlags.auth_revocable) warnings.push("issuer_can_revoke");
+    if (issuerFlags.auth_clawback_enabled) warnings.push("clawback_enabled");
+
+    return success(res, {
+      canTrust: blockers.length === 0,
+      blockers,
+      warnings,
+      requiredXLM: parseStellarAmount(requiredStroops),
+      spendableXLM: parseStellarAmount(spendableStroops),
+      issuerRequiresAuthorization: !!issuerFlags.auth_required,
+    });
+  } catch (err) {
+    handleAccountNotFound(err, next, req.params.id);
+  }
+});
+
+/**
  * GET /account/:id/balance-velocity
  *
  * Analyzes the rate of change in an account's balances over rolling time windows.
@@ -9680,7 +10535,7 @@ router.get("/:id/balance-velocity", async (req, res, next) => {
     }
 
     const currentBalances = {};
-    
+
     // Build map of current balances
     account.balances.forEach((balance) => {
       if (balance.asset_type === "native") {
@@ -9715,7 +10570,7 @@ router.get("/:id/balance-velocity", async (req, res, next) => {
     // Calculate balance changes by asset
     payments.forEach((payment) => {
       const operationTimestamp = new Date(payment.created_at).getTime();
-      
+
       // Determine asset key
       let assetKey;
       if (payment.asset_type === "native" || payment.asset_code === "XLM") {
@@ -9747,7 +10602,7 @@ router.get("/:id/balance-velocity", async (req, res, next) => {
       }
       if (operationTimestamp > timeWindows["7d"]) {
         balanceChanges[assetKey].change7d += change;
-        
+
         // Track daily change for velocity calculation
         const dayIndex = Math.floor((now - operationTimestamp) / (24 * 60 * 60 * 1000));
         if (!balanceChanges[assetKey].dailyChanges[dayIndex]) {
@@ -9767,7 +10622,7 @@ router.get("/:id/balance-velocity", async (req, res, next) => {
         const mean = dailyChanges.reduce((a, b) => a + b, 0) / dailyChanges.length;
         const variance = dailyChanges.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / dailyChanges.length;
         const stdDev = Math.sqrt(variance);
-        
+
         // Check if any recent change exceeds mean + 2σ
         const recentChange = changes.change24h;
         velocityFlag = Math.abs(recentChange - mean) > 2 * stdDev;

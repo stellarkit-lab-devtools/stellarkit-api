@@ -28,6 +28,7 @@ Asset codes are case-insensitive (`xlm:native` and `XLM:native` both work).
 | GET | `/dex/depth/:sellAsset/:buyAsset` | Full order-book depth analysis |
 | GET | `/dex/imbalance/:sellAsset/:buyAsset` | Buy/sell pressure imbalance detection |
 | GET | `/dex/arbitrage/:assetCode/:assetIssuer` | Circular arbitrage path discovery |
+| GET | `/dex/arbitrage/triangular` | Informational three-leg arbitrage cycle scan from a base asset |
 | GET | `/dex/top-markets` | Top markets ranked by recent trade activity |
 | GET | `/dex/volume-leaders` | Top assets ranked by 24h trading volume against XLM |
 
@@ -514,4 +515,27 @@ Amounts and prices have seven decimals. Fills use the offer's selling asset;
 `totalFilledAmount` sums the returned fills, rather than lifetime history.
 Closed offers are recovered from trades, with unavailable current offer fields
 set to null. An unknown offer returns `404 OfferNotFound`.
+
+## `GET /dex/arbitrage/triangular`
+
+Scans for three-leg cycles starting and ending in `base` (for example
+`XLM → A → B → XLM`). Candidate assets are the most active pairs by volume in
+recent trade history.
+
+| Query param | Default | Description |
+| ----------- | ------- | ----------- |
+| `base` | `XLM` | Base asset (`XLM`, `XLM:native`, or `CODE:ISSUER`); invalid bases return `400` |
+| `assets` | `12` | Number of candidate assets (integer, `1`–`20`) |
+| `minProfit` | `0.5` | Minimum profit in percent; cycles below this are filtered out |
+| `fresh` | `false` | Bypass cached candidate/order-book data |
+
+Order books are fetched with bounded concurrency and cached for 5 seconds. Each
+returned cycle has `legs: [{ sell, buy, price }]`, `profitPercent`, `maxSize`,
+and `confidence`. `maxSize` (in base units) is limited by the top-of-book depth
+on every leg, and `confidence` is `low` for thin books (`maxSize < 100` base
+units), `medium` otherwise, and `high` when `maxSize >= 1000`.
+
+**Informational only:** the response sets `informational: true` and does **not**
+model trading fees, latency, or competition from other arbitrage bots. Treat
+the cycles as leads to verify before executing any trade.
 

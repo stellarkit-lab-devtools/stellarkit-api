@@ -548,3 +548,17 @@ Error: Account GBXX... does not exist on the network
 | Real value at risk | ❌ No | ✅ Yes |
 | Friendbot available | ✅ Yes | ❌ No |
 | Key management | Relaxed | 🔒 Strict |
+## Request tracing and WebSocket limits
+
+`TRACE_PROPAGATION` defaults to `true`. StellarKit accepts a strict version-00
+W3C `traceparent`, rejects zero trace/span IDs, and creates a local trace when
+the header is invalid or absent. Request logs contain `traceId` and `spanId`.
+Responses return the request's trace ID with a new server span ID; Horizon and
+RPC calls receive child spans. A valid parent's `tracestate` passes upstream
+when its length is at most 512 characters; longer values are discarded.
+Set `TRACE_PROPAGATION=false` to ignore incoming context and omit outgoing
+propagation headers. Locally generated trace and span IDs remain in logs.
+
+`WS_MAX_SUBSCRIPTIONS` (default `10`) and `WS_SUBSCRIBE_RATE_LIMIT` (default `30`
+attempts per minute) configure [multiplexed WebSocket streams](streaming.md).
+

@@ -151,3 +151,19 @@ X-RateLimit-Reset: 2026-07-24T15:32:10.000Z
 - [Error Reference](error-reference.md) — all error types and status codes
 - [Getting Started Guide](getting-started.md) — initial setup and environment variables
 - [Environment Configuration](environment-configuration.md) — full `.env` reference
+
+## Inspecting your current usage
+
+`GET /usage` returns `{ identifiedBy, limit, used, remaining, resetsAt }`.
+`identifiedBy` is `key` when using `X-API-Key`, otherwise `ip`; `resetsAt` is an
+ISO 8601 timestamp. Send the same identity headers as your ordinary calls so the
+result reflects their selected bucket, including the existing account-header
+bucket when applicable. Route-specific secondary limits are not included.
+
+Usage reads do not increment or create limiter entries and are accessible even
+when the bucket is exhausted. Authentication still applies when enabled. API
+keys are hashed before use as store keys and are never included in the response.
+Responses use `Cache-Control: no-store`. Before the first counted request (or
+after expiry), `used` is zero and `resetsAt` describes a window starting now;
+the first counted request establishes the actual window reset time.
+
