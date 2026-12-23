@@ -73,7 +73,8 @@ This project is ideal for:
 - [Compliance Workflow Guide](docs/compliance-workflow.md) - Step-by-step KYC/AML workflow chaining risk score, watchlist, transaction velocity, compliance check, and freeze check into a compliance report
 - [Network Endpoints Guide](docs/network-endpoints.md) - All network and fee endpoints with curl examples, cache TTLs, and sample responses
 - [Caching Strategy](docs/caching-strategy.md) - Per-endpoint cache TTLs and configuration
-- [Logging Guide](docs/logging.md) - Log levels, configuration, structured log entry fields, JSON parsing, and production monitoring
+- [Logging Guide](docs/logging.md) - Log levels, configuration, structured log entry fields, JSON parsing, log hashing, and production monitoring
+- [Examples Guide](docs/examples.md) - Runnable JavaScript and TypeScript examples, `npx tsx` usage, and type-checking
 - [Monitoring Guide](docs/monitoring.md) - Key metrics, alert thresholds, health check polling strategy, and integration patterns for Prometheus, Datadog, CloudWatch, and uptime tools
 - [Observability Guide](docs/observability.md) - Cache stats endpoint, request tracing via requestId, and structured log field reference
 - [Performance Guide](docs/performance.md) - Latency expectations, cache TTL tuning, Horizon optimization, and scaling recommendations
@@ -312,11 +313,24 @@ See [docs/soroban.md](docs/soroban.md) for a full walkthrough with curl examples
 - `tests/` — 170+ test files organised into root-level unit tests, plus `integration/`, `middleware/`, `routes/`, `stream/`, and `utils/` subdirectories
 - `types/index.d.ts` — exported TypeScript type definitions
 - `docs/` — in-depth guides for deployment, webhooks, Soroban, streaming, rate limiting, observability, and more
-- `examples/` — runnable demo scripts for multisig, pool positions, spread calculation, and transaction search
+- `examples/` — runnable demo scripts for multisig, pool positions, spread calculation, and transaction search (JavaScript in `examples/`, typed TypeScript counterparts in `examples/ts/`)
 - `scripts/` — developer utility scripts including testnet account seeding and WebSocket client demo
 - `sdk/` — TypeScript SDK client with typed methods for accounts, assets, DEX, fees, network, and Soroban
 - `types/` — bundled TypeScript type declarations for use in TypeScript projects
 - `.github/` — GitHub Actions CI workflow and pull request template
+
+### Runnable Examples
+
+Every script in `examples/` has a typed TypeScript counterpart in `examples/ts/` using the SDK types. Run the JavaScript versions with `node` or the TypeScript versions with `npx tsx`; both produce identical output. Type-check all TypeScript examples with `npm run examples:check`.
+
+| Example | JavaScript | TypeScript (`npx tsx`) |
+|---------|-----------|------------------------|
+| Multisig check | `node examples/check-multisig.js <ADDRESS>` | `npx tsx examples/ts/check-multisig.ts <ADDRESS>` |
+| Pool positions | `node examples/pool-positions-demo.js <ACCOUNT_ID>` | `npx tsx examples/ts/pool-positions-demo.ts <ACCOUNT_ID>` |
+| DEX spread | `node examples/spread-calculator-demo.js <SELL> <BUY>` | `npx tsx examples/ts/spread-calculator-demo.ts <SELL> <BUY>` |
+| Memo search | `node examples/transaction-search-demo.js <ACCOUNT_ID> <MEMO> [TYPE]` | `npx tsx examples/ts/transaction-search-demo.ts <ACCOUNT_ID> <MEMO> [TYPE]` |
+
+See [docs/examples.md](docs/examples.md) for details.
 
 ### src/routes/ — Express Route Handlers
 
