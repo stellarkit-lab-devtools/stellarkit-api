@@ -21,6 +21,7 @@
 //   assetsOverview          ΓåÆ /assets-overview
 
 require("dotenv").config();
+require("./utils/hashAccounts").assertLogHashConfig();
 const express = require("express");
 const { installProcessHandlers } = require("./services/processHandlers");
 installProcessHandlers({ exit: process.exit });

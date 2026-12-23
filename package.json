@@ -9,6 +9,7 @@
     "dev": "nodemon src/index.js",
     "test": "jest --coverage",
     "test:types": "tsd --files 'sdk/tests/types/**/*.test-d.ts'",
+    "examples:check": "tsc --noEmit -p examples/ts/tsconfig.json",
     "lint": "eslint src/**/*.js",
     "lint:fix": "eslint src/**/*.js --fix",
     "seed": "node scripts/seed-testnet.js",
@@ -71,6 +72,7 @@
     "pino-pretty": "^10.2.0",
     "supertest": "^7.0.0",
     "tsd": "^0.31.0",
+    "tsx": "4.23.16",
     "typescript": "^6.0.3"
   }
 }
