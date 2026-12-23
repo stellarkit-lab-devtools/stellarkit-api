@@ -5,8 +5,8 @@
   "main": "src/index.js",
   "types": "types/index.d.ts",
   "scripts": {
-    "start": "node src/index.js",
-    "dev": "nodemon src/index.js",
+    "start": "node src/clusterLauncher.js",
+    "dev": "nodemon src/clusterLauncher.js",
     "test": "jest --coverage",
     "test:types": "tsd --files 'sdk/tests/types/**/*.test-d.ts'",
     "lint": "eslint src/**/*.js",
@@ -14,6 +14,7 @@
     "seed": "node scripts/seed-testnet.js",
     "seed:testnet": "node scripts/seed-testnet.js",
     "doctor": "node scripts/doctor.js",
+    "routes:untested": "node scripts/routes-untested.js",
     "new:route": "node scripts/new-route.js"
   },
   "keywords": [
