@@ -55,6 +55,7 @@ This project is ideal for:
 - [Soroban Integration Guide](docs/soroban-integration.md) - End-to-end workflow for querying contract state, monitoring events, checking expiry, and simulating invocations
 - [Soroban Contract Monitoring Guide](docs/soroban-monitoring.md) - Monitor deployed contracts: expiry, storage changes, upgrades, caller activity and failure rates, and network Soroban stats, with a complete alerting dashboard example
 - [Code Patterns Guide](docs/code-patterns.md) - Required patterns for new endpoints (Horizon instance, response envelope, amount formatting, caching, error handling), with wrong and correct examples
+- [Horizon Limitations Guide](docs/horizon-limitations.md) - Why Horizon scan caps cause partial results, cursor semantics, page-size caps, ingestion lag, rate limits, include_failed, and history retention — with StellarKit workarounds
 - [Soroban Endpoints Guide](docs/soroban.md) — Soroban contract endpoints: what Soroban is, how contract IDs work, and how to inspect deployed contracts via `/soroban/contract/:id`, `/soroban/contract/:id/storage`, and `/soroban/contract/:id/functions`
 - [Testnet Gotchas](docs/testnet-gotchas.md) - Why testnet returns empty lists or `AccountNotFound`: resets, Friendbot, thin liquidity, anchors and TOML, issuers, Soroban RPC retention, passphrases, with a symptom-to-cause table
 - [Production Deployment Guide](docs/deployment.md) - Deploy to production with Node.js, Docker, Railway, Render, or Fly.io

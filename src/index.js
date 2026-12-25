@@ -50,6 +50,7 @@ const readinessProbe = require("./services/readinessProbe");
 const restrictHttpMethods = require("./middleware/restrictHttpMethods");
 const contentTypeValidator = require("./middleware/contentTypeValidator");
 const bodySizeLimit = require("./middleware/bodySizeLimit");
+const bodyDepthLimit = require("./middleware/bodyDepthLimit");
 const errorHandler = require("./middleware/errorHandler");
 const requestIdMiddleware = require("./middleware/requestId");
 const { requestContextMiddleware } = require("./utils/requestContext");
@@ -88,6 +89,7 @@ const metricsRouter = require("./routes/metrics");
 const sorobanRouter = require("./routes/soroban");
 const networkRouter = require("./routes/network");
 const assetsOverviewRouter = require("./routes/assetsOverview");
+const signaturesRouter = require("./routes/signatures");
 
 const app = express();
 // Disable server identification header for security
@@ -269,6 +271,7 @@ app.use("/tx/decode", (err, req, res, next) => {
   next();
 });
 app.use(bodySizeLimit);
+app.use(bodyDepthLimit());
 app.use(rejectDuplicateQueryParams);
 app.use(hpp({ whitelist: ["limit", "order", "cursor", "operations"] }));
 
@@ -457,6 +460,7 @@ app.use("/claimable-balances", etagMiddleware, claimableBalancesRouter);
 app.use("/cache", cacheStatsRouter);
 app.use("/metrics", metricsRouter);
 app.use("/webhooks", webhooksRouter);
+app.use("/signatures", signaturesRouter);
 app.use("/soroban", sorobanRouter);
 app.use("/network", etagMiddleware, networkRouter);
 const transactionEffectsRouter = require("./routes/transaction.effects");
