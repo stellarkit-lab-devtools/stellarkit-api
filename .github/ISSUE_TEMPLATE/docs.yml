@@ -1,0 +1,42 @@
+name: Documentation issue
+description: Report missing, incorrect, or unclear documentation
+title: "docs: "
+labels:
+  - docs
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve the documentation. Please describe what is missing or wrong.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What documentation is missing, incorrect, or unclear?
+      placeholder: Describe the documentation issue.
+    validations:
+      required: true
+  - type: textarea
+    id: location
+    attributes:
+      label: Location
+      description: Where is the documentation (file path, URL, or section)?
+      placeholder: e.g. README.md, docs/getting-started.md, or a URL
+    validations:
+      required: false
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested change
+      description: What should the documentation say instead?
+      placeholder: Describe the improvement you would like to see.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I have searched existing issues to avoid duplicates
+          required: true
+</｜｜DSML｜｜ parameter>

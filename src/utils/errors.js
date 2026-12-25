@@ -1,3 +1,39 @@
+/**
+ * An Error carrying the optional metadata that errorHandler.js reads.
+ *
+ * @typedef {Error & {
+ *   status?: number,
+ *   statusCode?: number,
+ *   type?: string,
+ *   code?: string,
+ *   suggestion?: string|null,
+ *   details?: object,
+ *   response?: { status?: number, data?: any },
+ *   field?: string,
+ *   receivedValue?: any,
+ *   expectedFormat?: string,
+ *   isValidation?: boolean,
+ *   isInvalidAccountId?: boolean,
+ *   isInvalidAsset?: boolean,
+ *   isInvalidLimit?: boolean,
+ *   isInvalidCursor?: boolean,
+ *   isInvalidTransactionHash?: boolean,
+ *   isHorizonTimeout?: boolean,
+ *   isAccountNotFound?: boolean,
+ *   isAssetNotFound?: boolean,
+ *   isTrustlineNotFound?: boolean,
+ *   isTomlFetchFailed?: boolean,
+ *   isLiquidityPoolNotFound?: boolean,
+ *   accountId?: string,
+ *   address?: string,
+ *   assetCode?: string,
+ *   assetIssuer?: string,
+ *   issuer?: string,
+ *   poolId?: string,
+ *   network?: string,
+ * }} ApiError
+ */
+
 const HORIZON_TIMEOUT_MESSAGE =
   "The Stellar Horizon node did not respond in time.";
 const HORIZON_TIMEOUT_SUGGESTION =
@@ -6,7 +42,7 @@ const HORIZON_TIMEOUT_SUGGESTION =
 /**
  * Returns true when an error indicates Horizon did not respond before the timeout.
  *
- * @param {Error} err
+ * @param {any} err - Anything thrown by the SDK, axios or fetch.
  * @returns {boolean}
  */
 function isHorizonTimeoutError(err) {
@@ -17,7 +53,7 @@ function isHorizonTimeoutError(err) {
 
   const code = err.code || (err.cause && err.cause.code);
   if (code === "ECONNABORTED" || code === "ETIMEDOUT") return true;
-  if (err.name === "AbortError") return true;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
 
   const msg = (err.message || "").toLowerCase();
   return msg.includes("timeout") || msg.includes("timed out");
@@ -26,9 +62,10 @@ function isHorizonTimeoutError(err) {
 /**
  * Creates a structured HorizonTimeout error for slow or unresponsive Horizon nodes.
  *
- * @returns {Error}
+ * @returns {ApiError}
  */
 function makeHorizonTimeoutError() {
+  /** @type {ApiError} */
   const err = new Error(HORIZON_TIMEOUT_MESSAGE);
   err.isHorizonTimeout = true;
   err.status = 504;
@@ -40,9 +77,10 @@ function makeHorizonTimeoutError() {
  *
  * @param {string} accountId - Stellar public key that was not found
  * @param {string} network - Network name ("testnet" or "mainnet")
- * @returns {Error}
+ * @returns {ApiError}
  */
 function makeAccountNotFoundError(accountId, network) {
+  /** @type {ApiError} */
   const err = new Error(
     `Account ${accountId} was not found on the Stellar ${network} network.`
   );
@@ -54,6 +92,7 @@ function makeAccountNotFoundError(accountId, network) {
 }
 
 function makeAssetNotFoundError(code, issuer, network) {
+  /** @type {ApiError} */
   const err = new Error(
     `Asset ${code}:${issuer} was not found on the Stellar ${network} network.`
   );
@@ -72,9 +111,10 @@ function makeAssetNotFoundError(code, issuer, network) {
  * @param {string} address - Stellar account public key
  * @param {string} code - Asset code (e.g. "USDC")
  * @param {string} issuer - Asset issuer public key
- * @returns {Error}
+ * @returns {ApiError}
  */
 function makeTrustlineNotFoundError(address, code, issuer) {
+  /** @type {ApiError} */
   const err = new Error(
     `Account '${address}' does not hold a trustline for ${code}:${issuer}.`
   );
@@ -92,9 +132,10 @@ function makeTrustlineNotFoundError(address, code, issuer) {
  * missing file, or invalid TOML content.
  *
  * @param {string} issuer - Stellar public key of the asset issuer
- * @returns {Error}
+ * @returns {ApiError}
  */
 function makeTomlFetchFailedError(issuer) {
+  /** @type {ApiError} */
   const err = new Error(
     `Could not fetch stellar.toml for issuer '${issuer}'.`
   );
@@ -131,9 +172,10 @@ function makeOrderBookEmptyError(sellAssetCode, buyAssetCode) {
  *
  * @param {string} poolId - The liquidity pool ID that was not found
  * @param {string} network - Network name ("testnet" or "mainnet")
- * @returns {Error}
+ * @returns {ApiError}
  */
 function makeLiquidityPoolNotFoundError(poolId, network) {
+  /** @type {ApiError} */
   const err = new Error(
     `Liquidity pool ${poolId} was not found on the Stellar ${network} network.`
   );

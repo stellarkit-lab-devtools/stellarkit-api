@@ -16,7 +16,7 @@ function qp(param, msg) {
 /**
  * Creates a structured InvalidAccountId error.
  * @param {string} accountId
- * @returns {Error}
+ * @returns {import("./errors").ApiError}
  */
 function makeInvalidAccountIdError(accountId) {
   const value = typeof accountId === "string" ? accountId : "";
@@ -37,6 +37,7 @@ function makeInvalidAccountIdError(accountId) {
     contract_address: "Use a G... account address instead of a C... contract address.",
     secret_seed: "Never share a secret seed. Use the public G... account address instead.",
   };
+  /** @type {import("./errors").ApiError} */
   const err = new Error("The supplied value is not a valid Stellar account address.");
   err.isInvalidAccountId = true;
   err.type = "InvalidAccountId";
@@ -50,9 +51,10 @@ function makeInvalidAccountIdError(accountId) {
  * Creates a structured InvalidAsset error.
  * @param {string} message
  * @param {string} suggestion
- * @returns {Error}
+ * @returns {import("./errors").ApiError}
  */
 function makeInvalidAssetError(message, suggestion) {
+  /** @type {import("./errors").ApiError} */
   const err = new Error(message);
   err.isInvalidAsset = true;
   err.suggestion = suggestion || null;
@@ -67,10 +69,11 @@ function makeInvalidAssetError(message, suggestion) {
  * @param {string} field - Name of the field that failed validation.
  * @param {*} receivedValue - Value supplied by the caller.
  * @param {string} expectedFormat - Expected format description for the field.
- * @returns {Error} A validation error with metadata for API error handling.
+ * @returns {import("./errors").ApiError} A validation error with metadata for API error handling.
  * @throws {Error} Always throws an Error instance populated with validation metadata.
  */
 function makeValidationError(message, field, receivedValue, expectedFormat) {
+  /** @type {import("./errors").ApiError} */
   const err = new Error(message);
   err.isValidation = true;
   err.field = field;
@@ -181,12 +184,13 @@ function validateAssetCode(code) {
  * @throws {Error} Throws an InvalidLimit error when the limit is non-numeric, <= 0, or > max.
  */
 function validateLimit(limit, max = 100) {
-  const parsed = parseInt(limit, 10);
+  const parsed = parseInt(/** @type {string} */ (limit), 10);
   if (isNaN(parsed) || parsed < 1 || parsed > max) {
     const defaultMessage = "limit must be a number between 1 and 100.";
     const message = max !== 100
       ? `limit must be a number between 1 and ${max}.`
       : defaultMessage;
+    /** @type {import("./errors").ApiError} */
     const err = new Error(message);
     err.isInvalidLimit = true;
     err.status = 400;
@@ -299,6 +303,7 @@ function validateCursor(cursor) {
     cursor.trim() === "" ||
     !CURSOR_PATTERN.test(cursor)
   ) {
+    /** @type {import("./errors").ApiError} */
     const err = new Error("The provided cursor value is invalid.");
     err.isInvalidCursor = true;
     err.type = "InvalidCursor";
@@ -360,6 +365,7 @@ function validateISODate(value, field) {
 function validateTransactionHash(hash) {
   const isHex64 = typeof hash === "string" && /^[0-9a-fA-F]{64}$/.test(hash);
   if (!isHex64) {
+    /** @type {import("./errors").ApiError} */
     const err = new Error(`'${hash}' is not a valid transaction hash.`);
     err.isInvalidTransactionHash = true;
     err.type = "InvalidTransactionHash";
@@ -425,6 +431,68 @@ function validateDaysLookback(value, defaultDays = 30) {
   return parsed;
 }
 
+/**
+ * Validate a DNS domain name (used for federation addresses and TOML lookups).
+ *
+ * Rules:
+ * - must be a string, trimmed, at most 253 characters
+ * - lowercased before validation
+ * - no scheme, path, port, query or whitespace
+ * - at least two labels, each 1–63 characters of [a-z0-9-]
+ * - labels must not start or end with a hyphen
+ * - the final label (TLD) must be at least two characters and not all digits
+ *
+ * @param {*} domain - The domain name to validate.
+ * @returns {string} The normalized (lowercased) domain name.
+ * @throws {Error} A validation error (isValidation = true, status = 400) when invalid.
+ */
+function validateDomainName(domain) {
+  const fail = (msg) => {
+    const err = makeValidationError(
+      msg,
+      "domain",
+      domain,
+      "DNS domain name (e.g. example.com)"
+    );
+    err.status = 400;
+    throw err;
+  };
+
+  if (typeof domain !== "string") {
+    fail("Domain must be a valid DNS name (e.g. example.com).");
+  }
+  const normalized = domain.trim().toLowerCase();
+  if (!normalized) {
+    fail("Domain is required.");
+  }
+  if (normalized.length > 253) {
+    fail("Domain must be at most 253 characters long.");
+  }
+  if (/[\s/\\?#@:]/.test(normalized)) {
+    fail("Domain must be a bare DNS name without scheme, port or path.");
+  }
+  const labels = normalized.split(".");
+  if (labels.length < 2) {
+    fail("Domain must contain at least two labels (e.g. example.com).");
+  }
+  for (const label of labels) {
+    if (label.length < 1 || label.length > 63) {
+      fail("Each domain label must be 1–63 characters long.");
+    }
+    if (!/^[a-z0-9-]+$/.test(label)) {
+      fail("Domain labels may only contain letters, digits and hyphens.");
+    }
+    if (label.startsWith("-") || label.endsWith("-")) {
+      fail("Domain labels must not start or end with a hyphen.");
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (tld.length < 2 || /^\d+$/.test(tld)) {
+    fail("Domain must end with a valid top-level domain.");
+  }
+  return normalized;
+}
+
 module.exports = {
   validateAccountId,
   validateContractId,
@@ -439,4 +507,5 @@ module.exports = {
   validateTransactionHash,
   isValidPoolId,
   validateDaysLookback,
+  validateDomainName,
 };

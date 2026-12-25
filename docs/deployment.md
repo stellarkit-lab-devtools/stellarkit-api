@@ -224,6 +224,9 @@ STELLAR_NETWORK=mainnet
 
 ### What Changes When You Switch Networks
 
+For the symptoms these differences cause (`AccountNotFound` after a testnet reset, `OrderBookEmpty`, Friendbot returning 403 on mainnet, Soroban RPC retention), see [Testnet Gotchas](testnet-gotchas.md).
+
+
 | Aspect | Testnet | Mainnet |
 |--------|---------|---------|
 | **Horizon Endpoint** | `https://horizon-testnet.stellar.org` | `https://horizon.stellar.org` |
@@ -877,6 +880,7 @@ Solutions:
 ## Additional Resources
 
 - [Environment Configuration Guide](environment-configuration.md)
+- [Testnet Gotchas](testnet-gotchas.md) — why testnet returns empty lists or `AccountNotFound`
 - [Stellar Networks Documentation](https://developers.stellar.org/docs/learn/networks)
 - [Horizon API Reference](https://developers.stellar.org/docs/data/apis/horizon)
 - [Stellar Status Page](https://stellar.statuspage.io)

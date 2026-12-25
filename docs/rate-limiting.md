@@ -77,16 +77,24 @@ See [Running Behind a Reverse Proxy](deployment.md#running-behind-a-reverse-prox
 
 ## Response Headers
 
-Because of how the limiter is configured, StellarKit API does **not** send `X-RateLimit-*` headers on ordinary, successful requests — only when a request is rejected for exceeding the limit. When that happens, the `429` response includes:
+Every rate-limited response includes both the draft-7 `RateLimit` headers and
+the legacy `X-RateLimit-*` headers. The limit, remaining count, and reset delay
+match between the two families. Reset values are seconds until the active
+window resets. `RateLimit-Policy` describes the configured window. A `429`
+response also includes `Retry-After`, equal to the reset delay.
 
 | Header | Description |
 | --- | --- |
-| `X-RateLimit-Limit` | The max requests allowed in the current window for the limiter that was triggered (e.g. `100` for the global limiter, `20` for account summary). |
-| `X-RateLimit-Remaining` | Always `0` on a `429` response — the request was rejected because the budget was exhausted. |
-| `X-RateLimit-Reset` | ISO 8601 timestamp of when the current window resets and the counter goes back to `0`. |
-| `Retry-After` | Seconds to wait before retrying, equivalent to the remaining time in the current window. |
+| `RateLimit` | Draft-7 fields: `limit`, `remaining`, and `reset` (seconds until reset). |
+| `RateLimit-Policy` | Draft-7 policy, for example `100;w=900` (100 requests per 900-second window). |
+| `X-RateLimit-Limit` | Maximum requests allowed in the active window. |
+| `X-RateLimit-Remaining` | Requests remaining; this is `0` on a `429`. |
+| `X-RateLimit-Reset` | Seconds until the active window resets, matching `RateLimit`'s `reset`. |
+| `Retry-After` | On `429`, seconds to wait, matching both reset values. |
 
-Since there is no way to read remaining quota from a successful response, treat a `429` as the first signal that you're near (or over) the limit, and use `Retry-After` / `X-RateLimit-Reset` to pace subsequent requests. If you need proactive usage tracking, count requests on the client side against the configured `RATE_LIMIT_MAX` and window.
+Read `RateLimit` or `X-RateLimit-Remaining` from successful responses to track
+quota. On `429`, use `Retry-After` or either reset field to pace subsequent
+requests.
 
 ---
 
@@ -95,10 +103,12 @@ Since there is no way to read remaining quota from a successful response, treat 
 ```
 HTTP/1.1 429 Too Many Requests
 Content-Type: application/json
-Retry-After: 900
+RateLimit: limit=100, remaining=0, reset=900
+RateLimit-Policy: 100;w=900
 X-RateLimit-Limit: 100
 X-RateLimit-Remaining: 0
-X-RateLimit-Reset: 2026-07-24T15:32:10.000Z
+X-RateLimit-Reset: 900
+Retry-After: 900
 ```
 
 ```json
@@ -114,13 +124,13 @@ X-RateLimit-Reset: 2026-07-24T15:32:10.000Z
 ```
 
 - `error.retryAfter` — seconds until the window resets (same value as the `Retry-After` header).
-- `error.resetAt` — ISO 8601 timestamp of the reset (same value as `X-RateLimit-Reset`).
+- `error.resetAt` — ISO 8601 timestamp of the reset.
 
 ---
 
 ## Recommended Retry Strategy
 
-1. **Don't retry immediately in a loop.** On a `429`, read `Retry-After` (seconds) or `X-RateLimit-Reset` (timestamp) and wait at least that long before the next attempt.
+1. **Don't retry immediately in a loop.** On a `429`, read `Retry-After` or either reset field (seconds) and wait at least that long before the next attempt.
 2. **Use exponential backoff with jitter** for repeated failures (including transient `5xx` errors), rather than retrying at a fixed interval:
    ```js
    async function requestWithBackoff(fn, attempt = 0) {

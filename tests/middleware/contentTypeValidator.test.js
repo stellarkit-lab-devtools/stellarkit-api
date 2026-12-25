@@ -2,10 +2,11 @@
  * Unit tests for the Content-Type validation middleware.
  *
  * Verifies that:
- *   - POST and PATCH without Content-Type: application/json → 415 with the
- *     correct error shape.
+ *   - POST and PATCH with a body and without Content-Type: application/json
+ *     return 415 with the correct error shape.
  *   - GET and DELETE are never blocked.
- *   - A correct Content-Type passes through.
+ *   - JSON Content-Type, including charset parameters, passes through.
+ *   - Bodyless POST and PATCH requests are unaffected.
  */
 
 const request = require("supertest");
@@ -86,21 +87,29 @@ describe("contentTypeValidator middleware", () => {
       expect(res.body.ok).toBe(true);
     });
 
-    it("rejects a POST with an empty body and no Content-Type with 415", async () => {
+    it("allows application/json with a charset parameter", async () => {
+      const res = await request(app)
+        .post("/test")
+        .set("Content-Type", "application/json; charset=utf-8")
+        .send(JSON.stringify({ foo: "bar" }));
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.ok).toBe(true);
+    });
+
+    it("allows a bodyless POST without Content-Type", async () => {
       const res = await request(app).post("/test");
 
-      expect(res.statusCode).toBe(415);
-      expect(res.body.error.type).toBe("InvalidContentType");
+      expect(res.statusCode).toBe(200);
+      expect(res.body.ok).toBe(true);
     });
   });
 
   // ── PATCH ───────────────────────────────────────────────────────────────────
 
   describe("PATCH requests", () => {
-    it("rejects a PATCH with no Content-Type header with 415", async () => {
-      const res = await request(app)
-        .patch("/test")
-        .send("some body");
+    it("rejects a PATCH with a body and no Content-Type header with 415", async () => {
+      const res = await request(app).patch("/test").send("some body");
 
       expect(res.statusCode).toBe(415);
       expect(res.body.error.type).toBe("InvalidContentType");
@@ -123,6 +132,13 @@ describe("contentTypeValidator middleware", () => {
         .send(JSON.stringify({ update: true }));
 
       expect(res.statusCode).toBe(200);
+    });
+
+    it("allows a bodyless PATCH without Content-Type", async () => {
+      const res = await request(app).patch("/test");
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.ok).toBe(true);
     });
   });
 

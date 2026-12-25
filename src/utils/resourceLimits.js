@@ -1,6 +1,7 @@
 const { xdr } = require("@stellar/stellar-sdk");
 
 // Only request settings understood by this SDK. Omitted ledger entries remain null.
+/** @type {Array<[setting: string, section: string, arm: string, fields: string|string[]]>} */
 const SETTINGS = [
   ["configSettingContractComputeV0", "compute", "contractCompute", ["ledgerMaxInstructions", "txMaxInstructions", "txMemoryLimit"]],
   ["configSettingContractLedgerCostV0", "ledgerAccess", "contractLedgerCost", [

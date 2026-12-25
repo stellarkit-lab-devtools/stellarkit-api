@@ -2,6 +2,26 @@
 
 This guide explains the Stellar network environment variables and how to configure StellarKit API for development, testing, and production.
 
+## Cluster workers
+
+`CLUSTER_WORKERS` controls the managed Node.js worker pool. It defaults to `1`,
+which runs without clustering; set it to a positive integer or `auto` to use
+available CPUs. The worker count is capped by `CLUSTER_MAX_WORKERS`, which
+defaults to `8`. When multiple workers are enabled, the primary process
+restarts crashed workers with exponential backoff (up to 30 seconds) and stops
+restarting after more than 10 crashes in one minute.
+
+On `SIGTERM` or `SIGINT`, the primary forwards the signal to workers and waits
+`SHUTDOWN_TIMEOUT_MS` (default `10000`) before force-killing remaining workers.
+Each worker has its own in-memory cache and rate-limit state. Configure shared
+stores if those states need to be consistent across workers.
+
+```env
+CLUSTER_WORKERS=auto
+CLUSTER_MAX_WORKERS=8
+SHUTDOWN_TIMEOUT_MS=10000
+```
+
 ## Quick Reference
 
 | Environment | Network | Horizon URL | Use Case |
@@ -164,6 +184,22 @@ See [Logging Guide](./logging.md) for full details on structured logging, log pa
 
 ---
 
+## DEBUG_PARAM
+
+**Variable:** `DEBUG_PARAM`
+**Default:** `false`
+
+Set `DEBUG_PARAM=true` to allow `?debug=true` to add upstream call details to
+`meta.debug` for that request. The details include the matched route, cache
+status, total upstream time, and up to 50 upstream calls. Call records include
+only method, path/query, status, and duration; hosts, credentials, and headers
+are omitted, and credential-like query parameters are redacted. Debug responses
+use `Cache-Control: no-store`.
+
+The query parameter is ignored unless the environment flag is enabled. Enabling
+the feature with `NODE_ENV=production` logs a warning at startup. Enable it
+temporarily for troubleshooting and disable it afterward.
+
 ## HORIZON_URL
 
 For an ordered list of endpoints and sticky recovery, see
@@ -305,6 +341,41 @@ MIN_RESPONSE_TIME_MS=0
 - Setting the value to `0` disables padding and reintroduces the timing difference.
 
 See [Error Codes](./error-codes.md) for the `InvalidAccountId` response shape.
+
+---
+
+## Account allowlist
+
+**Optional** | **Default:** unset (every account is served)
+
+Restricts which accounts the `/account/:id` and `/account/:id/*` routes will serve. Set **one** of:
+
+| Variable | Format |
+|---|---|
+| `ALLOWED_ACCOUNTS` | Comma-separated `G...` addresses |
+| `ALLOWED_ACCOUNTS_FILE` | Path to a file with one `G...` address per line (blank lines are ignored) |
+
+```bash
+ALLOWED_ACCOUNTS_FILE=/etc/stellarkit/accounts.txt
+```
+
+- Up to 10,000 entries. Use the file for long lists, because operating systems limit the size of environment variables.
+- The list is read once at startup. Restart the server to apply changes.
+- Any other valid address gets `403 AccountNotAllowed`, with no upstream call. Malformed addresses still get `400 InvalidAccountId`.
+- The server refuses to start when an entry is invalid, the list is empty, the file cannot be read, or both variables are set.
+
+### Out of scope
+
+The allowlist covers only the account in the `/account/:id` path. These routes accept addresses in other ways and are **not** restricted. If you need a strict boundary, turn them off with `DISABLED_ROUTES` or block them at your proxy.
+
+| Where the address is | Routes |
+|---|---|
+| Request body | `POST /account/freeze-status`, all `POST /accounts/*` batch routes, `POST /utils/muxed-address`, `POST /utils/simulate-payment`, `POST /utils/decode-xdr`, `POST /utils/decode-transaction`, `POST /tx/decode`, webhook registration under `/webhooks` |
+| Query parameters | `GET /utils/validate-account?id=`, `GET /events`, asset issuers in filters such as `assetIssuer` |
+| Other paths | `GET /transactions/:id`, `GET /transactions/:id/operations`, `GET /stream/transactions/:id`, `GET /stream/payments/:id`, `GET /claimable-balances/by-sponsor/:address`, `GET /claimable-balances/:id/evaluate/:accountId`, `GET /utils/friendbot/:accountId`, and issuers in `/asset/*` and `/dex/*` |
+| WebSocket messages | Subscriptions that name an account |
+
+Allowed accounts' responses can also mention other accounts, for example payment counterparties.
 
 ---
 

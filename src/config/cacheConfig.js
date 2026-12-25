@@ -20,7 +20,11 @@
  *   CACHE_TTL_BALANCES_BY_SPONSOR_MS — /claimable-balances/by-sponsor (default: 30 000 ms)
  *   CACHE_TTL_FREEZE_CHECK_MS   — /account/:id/freeze-status     (default: 30 000 ms)
  *   CACHE_TTL_SIGNING_KEYS_MS   — /account/:id/signing-keys      (default: 20 000 ms)
+ *   CACHE_TTL_CONTRACT_STORAGE_MS  — /soroban/contract/:id/storage (default: 15 000 ms)
+ *   CACHE_TTL_CONTRACT_STORAGE_ENTRY_MS — /soroban/contract/:id/storage/entry (default: 15 000 ms)
+ *   CACHE_TTL_CONTRACT_FUNCTIONS_MS — /soroban/contract/:id/functions (default: 60 000 ms)
  *   CACHE_TTL_SOROBAN_STATS_MS  — /network/soroban-stats         (default: 60 000 ms)
+ *   CACHE_TTL_LEDGER_TRANSACTIONS_MS — /network/ledgers/:sequence/transactions (default: 3 600 000 ms)
  *   CACHE_TTL_PAYMENTS_MS       — /account/:id/payments          (default: CACHE_TTL_MS / 5 000 ms)
  *   CACHE_TTL_ACCOUNT_TRANSACTIONS_MS — /account/:id/transactions (default: CACHE_TTL_MS / 5 000 ms)
  *   CACHE_TTL_TOKEN_INFO_MS     — /soroban/contract/:id/token-info (default: 60 000 ms)
@@ -30,15 +34,20 @@
  * existing deployments are not broken.
  */
 
+/**
+ * @param {string|undefined} ms
+ * @param {number} defaultMs
+ * @returns {number}
+ */
 function msToSeconds(ms, defaultMs) {
-  const parsed = parseInt(ms, 10);
+  const parsed = parseInt(/** @type {string} */ (ms), 10);
   return (Number.isFinite(parsed) && parsed > 0 ? parsed : defaultMs) / 1000;
 }
 
-const globalFallbackMs = parseInt(process.env.CACHE_TTL_MS, 10) || 5000;
+const globalFallbackMs = parseInt(/** @type {string} */ (process.env.CACHE_TTL_MS), 10) || 5000;
 
 // Opt-in stale-while-revalidate window (milliseconds). 0 means disabled.
-const swrParsed = parseInt(process.env.CACHE_SWR_MS, 10);
+const swrParsed = parseInt(/** @type {string} */ (process.env.CACHE_SWR_MS), 10);
 const swrMs = Number.isFinite(swrParsed) && swrParsed > 0 ? swrParsed : 0;
 
 const cacheTTL = {
@@ -50,7 +59,7 @@ const cacheTTL = {
   /** /network-status — live Horizon root payload, 10 s default */
   networkStatus: msToSeconds(
     process.env.CACHE_TTL_NETWORK_STATUS_MS,
-    parseInt(process.env.CACHE_TTL_MS, 10) || 10000
+    parseInt(/** @type {string} */ (process.env.CACHE_TTL_MS), 10) || 10000
   ),
 
   /** /fee-estimate and /fee-estimate/surge-status */
@@ -191,28 +200,34 @@ const cacheTTL = {
     10000
   ),
 
-  /** /soroban/contract/:id/storage — instance storage changes only on invoke */
-  contractStorage: msToSeconds(
-    process.env.CACHE_TTL_CONTRACT_STORAGE_MS,
-    15000
-  ),
-
   /** /soroban/contract/:id/functions — contract ABI is immutable per WASM hash */
   contractFunctions: msToSeconds(
     process.env.CACHE_TTL_CONTRACT_FUNCTIONS_MS,
     60000
   ),
 
+  /** /soroban/contract/:id/storage/entry — single storage entry lookup */
+  contractStorageEntry: msToSeconds(
+    process.env.CACHE_TTL_CONTRACT_STORAGE_ENTRY_MS,
+    15000
+  ),
+
   /** /soroban/transactions/:hash — transaction results are immutable once finalized */
   sorobanTransaction: msToSeconds(
     process.env.CACHE_TTL_SOROBAN_TX_MS,
-    30000
+    60000
   ),
 
   /** /network/soroban-stats — scans up to 2,000 operations, so cache for 60 s */
   sorobanStats: msToSeconds(
     process.env.CACHE_TTL_SOROBAN_STATS_MS,
     60000
+  ),
+
+  /** /network/ledgers/:sequence/transactions — closed ledgers are immutable */
+  ledgerTransactions: msToSeconds(
+    process.env.CACHE_TTL_LEDGER_TRANSACTIONS_MS,
+    3600000
   ),
 
   /** /account/:id/payments — paginated payment history */
@@ -243,6 +258,14 @@ const cacheTTL = {
   balanceVelocity: msToSeconds(
     process.env.CACHE_TTL_BALANCE_VELOCITY_MS,
     30000
+  ),
+
+  /** AccountNotFound (HTTP 404) negative cache — cached per address to avoid
+   *  repeated upstream calls for addresses that do not exist. Only definite
+   *  404 responses are cached; 429, 5xx, and timeouts are never cached. */
+  notFound: msToSeconds(
+    process.env.CACHE_TTL_NOT_FOUND_MS,
+    10000
   ),
 };
 

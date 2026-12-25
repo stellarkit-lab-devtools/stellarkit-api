@@ -12,6 +12,7 @@ This guide documents all network-level and fee-related endpoints in the StellarK
 - [GET /network/recommended-fee](#get-networkrecommended-fee)
 - [GET /network/ledger-timing](#get-networkledger-timing)
 - [GET /network/ledger-history](#get-networkledger-history)
+- [GET /network/ledgers/:sequence/transactions](#get-networkledgerssequencetransactions)
 - [GET /network/validators](#get-networkvalidators)
 - [GET /fee-estimate](#get-fee-estimate)
 - [GET /fee-estimate/surge-status](#get-fee-estimatesurge-status)
@@ -249,6 +250,59 @@ Cached for 10 seconds.
 ```bash
 curl "https://api.stellarkit.io/network/ledger-history"
 curl "https://api.stellarkit.io/network/ledger-history?limit=5"
+```
+
+---
+
+## GET /network/ledgers/:sequence/transactions
+
+Returns the transactions included in one closed ledger.
+
+### Query Parameters
+
+- `limit` (number, optional): results per page (1–200, default: 20)
+- `order` (string, optional): `asc` or `desc` (default: `desc`)
+- `cursor` (string, optional): `meta.nextCursor` from the previous page. `page` is also accepted.
+- `includeFailed` (boolean, optional): include failed transactions when `"true"` (default: `false`)
+- `fresh` (boolean, optional): bypass the cache when `"true"`
+
+### Response
+
+```json
+{
+  "success": true,
+  "meta": { "count": 1, "limit": 20, "order": "desc", "nextCursor": null, "hasMore": false },
+  "data": {
+    "items": [
+      {
+        "hash": "3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889",
+        "sourceAccount": "GA5ZSEYJB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+        "feeAccount": "GA5ZSEYJB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+        "operationCount": 1,
+        "feeChargedStroops": 100,
+        "successful": true,
+        "createdAt": "2024-03-15T10:30:00.000Z",
+        "memoType": "text",
+        "memo": "invoice 42"
+      }
+    ]
+  }
+}
+```
+
+### Errors
+
+- `400 ValidationError`: the sequence is not a positive integer
+- `404 LedgerNotFound`: the ledger is in the future or unknown
+
+### Cache
+
+Cached for 1 hour (`CACHE_TTL_LEDGER_TRANSACTIONS_MS`), because closed ledgers never change. Errors are not cached.
+
+### cURL Example
+
+```bash
+curl "https://api.stellarkit.io/network/ledgers/50123456/transactions?limit=50&includeFailed=true"
 ```
 
 ---

@@ -1,4 +1,5 @@
 const StellarKitError = require("./StellarKitError");
+const { isHorizonTimeoutError, makeHorizonTimeoutError } = require("./errors");
 
 function configuredUrls(env, fallback) {
   const urls = (env.HORIZON_URLS || "").split(",").map((url) => url.trim()).filter(Boolean);
@@ -23,7 +24,7 @@ function retryable(error) {
     "ECONNABORTED", "EPIPE", "ENETUNREACH", "EHOSTUNREACH", "ERR_NETWORK", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"]
     .includes(error.code || error.cause?.code) ||
     /timeout|timed out|fetch failed|network error|socket hang up|econnrefused|econnreset|enotfound/i.test(error.message || "") ||
-    error.name === "AbortError" || error.name === "NetworkError";
+    error.name === "AbortError" || error.name === "TimeoutError" || error.name === "NetworkError";
 }
 
 // Never retain SDK request/config objects: they can contain URL credentials.
@@ -45,6 +46,7 @@ function safeError(error, urls) {
     );
     return value;
   };
+  /** @type {import("./errors").ApiError} */
   const result = new Error(clean(error.message || "Horizon request failed."));
   result.code = error.code;
   result.status = error.status;
@@ -58,6 +60,7 @@ function createHorizonFailover({ urls, createServer, stickyMs = 60000, now = Dat
   let stickyUntil = 0;
 
   async function request(operation) {
+    let lastError;
     const first = active !== 0 && now() < stickyUntil ? active : 0;
     for (let attempt = 0; attempt < clients.length; attempt++) {
       const index = (first + attempt) % clients.length;
@@ -70,9 +73,12 @@ function createHorizonFailover({ urls, createServer, stickyMs = 60000, now = Dat
         active = index;
         return result;
       } catch (error) {
+        lastError = error;
         if (!retryable(error)) throw safeError(error, urls);
       }
     }
+    if (isHorizonTimeoutError(lastError)) throw makeHorizonTimeoutError();
+    /** @type {StellarKitError & { status?: number }} */
     const error = new StellarKitError("Stellar Horizon is unavailable. Please try again.", 503, "UpstreamUnavailable");
     error.status = 503;
     throw error;
@@ -93,7 +99,7 @@ function createHorizonFailover({ urls, createServer, stickyMs = 60000, now = Dat
         if (property === "then") return undefined;
         const value = object[property];
         if (typeof value !== "function") return value;
-        if (!steps.length && asyncMethods.has(property)) {
+        if (!steps.length && asyncMethods.has(/** @type {string} */ (property))) {
           return (...args) => run((client) => client[property](...args));
         }
         return (...args) => {

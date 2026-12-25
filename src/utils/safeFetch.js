@@ -19,6 +19,8 @@
 const dns = require("dns");
 const https = require("https");
 const urlLib = require("url");
+const { addUpstreamDuration } = require("./serverTiming");
+const { recordUpstreamCall } = require("./requestContext");
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const MAX_BODY_BYTES = 100 * 1024;
@@ -34,6 +36,9 @@ class SafeFetchError extends Error {
   }
 }
 
+/**
+ * @returns {never}
+ */
 function fail() {
   throw new SafeFetchError();
 }
@@ -131,7 +136,7 @@ function resolveDns(hostname, lookup) {
   });
 }
 
-function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request, headers = {} }) {
+function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request, accept = "text/plain,*/*" }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -154,8 +159,7 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
         headers: {
           Host: port && port !== 443 ? `${hostname}:${port}` : hostname,
           "User-Agent": "StellarKit-API/1.0",
-          Accept: "text/plain,*/*",
-          ...headers,
+          Accept: accept,
         },
       },
       (res) => {
@@ -189,38 +193,45 @@ function requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, reques
 }
 
 /**
- * Fetch a stellar.toml over HTTPS with SSRF protections.
+ * Fetch an arbitrary HTTPS URL with SSRF protections.
  *
- * Default mode returns the raw TOML body string. With `options.withMeta`
- * the resolved value is `{ status, body, etag, lastModified }` and response
- * headers are exposed so callers can implement conditional revalidation
- * (ETag / Last-Modified validators). A 304 response is surfaced as
- * `{ status: 304, body: "", ... }` instead of an error when validators were
- * sent; callers decide how to refresh their cache TTL.
- *
- * @param {string} homeDomain - Issuer home domain (no scheme or path).
+ * @param {string} targetUrl - Full https:// URL to fetch.
  * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs,
- *   withMeta (boolean), headers (extra request headers, e.g. If-None-Match).
- * @returns {Promise<string|{status:number,body:string,etag:string|null,lastModified:string|null}>}
- *   Raw TOML text, or a metadata object when withMeta is true.
+ *   maxBodyBytes, maxRedirects, accept.
+ * @returns {Promise<string>} Raw response body text.
  * @throws {SafeFetchError} Generic error for every failure mode.
  */
-async function safeFetchToml(
-  homeDomain,
+async function safeFetchUrl(
+  targetUrl,
   {
     dnsLookup = dns.lookup,
     request = https.request,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     maxBodyBytes = MAX_BODY_BYTES,
     maxRedirects = MAX_REDIRECTS,
-    withMeta = false,
-    headers = {},
+    accept = "text/plain,*/*",
   } = {},
 ) {
-  let hostname = normaliseDomain(homeDomain);
+  let parsed;
+  try {
+    parsed = new urlLib.URL(String(targetUrl));
+  } catch (_) {
+    fail();
+  }
+  if (!parsed || parsed.protocol !== "https:") fail();
+  if (parsed.username || parsed.password) fail();
+
+  let hostname = normaliseDomain(parsed.hostname);
   if (!hostname) fail();
-  let path = TOML_PATH;
-  let port = 443;
+  let path = `${parsed.pathname || "/"}${parsed.search || ""}`;
+  let port = parsed.port ? Number(parsed.port) : 443;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) fail();
+
+  const startedAt = process.hrtime.bigint();
+  const recordDuration = () => {
+    const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+    addUpstreamDuration(elapsedMs);
+  };
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     // Every hop (including the first) resolves and vets DNS afresh.
@@ -235,20 +246,24 @@ async function safeFetchToml(
     const ip = addresses[0];
 
     let response;
+    const requestStartedAt = process.hrtime.bigint();
     try {
-      response = await requestOnce({
-        hostname,
-        ip,
-        path,
-        port,
-        timeoutMs,
-        maxBodyBytes,
-        request,
-        headers,
-      });
+      response = await requestOnce({ hostname, ip, path, port, timeoutMs, maxBodyBytes, request, accept });
     } catch (_) {
+      recordUpstreamCall({
+        method: "GET",
+        path,
+        status: null,
+        durationMs: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
+      });
       fail();
     }
+    recordUpstreamCall({
+      method: "GET",
+      path,
+      status: response.status,
+      durationMs: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
+    });
 
     if (response.status >= 300 && response.status < 400 && response.status !== 304 && response.headers.location) {
       if (hop === maxRedirects) fail();
@@ -275,23 +290,45 @@ async function safeFetchToml(
     }
 
     if (response.status < 200 || response.status >= 300) fail();
-
-    if (withMeta) {
-      return {
-        status: response.status,
-        body: response.body,
-        etag: response.headers.etag || null,
-        lastModified: response.headers["last-modified"] || null,
-      };
-    }
+    recordDuration();
     return response.body;
   }
 
   fail();
 }
 
+/**
+ * Fetch a stellar.toml over HTTPS with SSRF protections.
+ *
+ * @param {string} homeDomain - Issuer home domain (no scheme or path).
+ * @param {object} [options] - Test seams: dnsLookup, request, timeoutMs.
+ * @returns {Promise<string>} Raw TOML text.
+ * @throws {SafeFetchError} Generic error for every failure mode.
+ */
+async function safeFetchToml(
+  homeDomain,
+  {
+    dnsLookup = dns.lookup,
+    request = https.request,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    maxBodyBytes = MAX_BODY_BYTES,
+    maxRedirects = MAX_REDIRECTS,
+  } = {},
+) {
+  const hostname = normaliseDomain(homeDomain);
+  if (!hostname) fail();
+  return safeFetchUrl(`https://${hostname}${TOML_PATH}`, {
+    dnsLookup,
+    request,
+    timeoutMs,
+    maxBodyBytes,
+    maxRedirects,
+  });
+}
+
 module.exports = {
   safeFetchToml,
+  safeFetchUrl,
   safeFetch: safeFetchToml,
   SafeFetchError,
   isBlockedAddress,

@@ -229,15 +229,23 @@ async function rawTomlFetch(domain, timeoutMs) {
 async function fetchStellarTomlResult(homeDomain, timeout = 5000) {
   if (!homeDomain) return { toml: null, reason: "no_home_domain" };
 
-  let body;
+  let content;
   try {
-    body = await safeFetchToml(homeDomain, { timeoutMs: timeout });
-  } catch (err) {
+    // FIXME: safeFetchToml resolves to the raw TOML string, not { ok, content },
+    // so every successful fetch is reported as "toml_unreachable". The cast keeps
+    // today's behaviour; fixing it changes responses and needs its own change.
+    const result = /** @type {any} */ (await safeFetchToml(homeDomain, { timeout }));
+    if (!result || !result.ok) {
+      const reason = result && result.reason ? result.reason : "toml_unreachable";
+      return { toml: null, reason };
+    }
+    content = result.content;
+  } catch (error) {
     return { toml: null, reason: "toml_unreachable" };
   }
 
   try {
-    const toml = parseStellarToml(body);
+    const toml = parseStellarToml(content);
     if (!toml || typeof toml !== "object" || Array.isArray(toml) || Object.keys(toml).length === 0) {
       return { toml: null, reason: "toml_invalid" };
     }

@@ -10,10 +10,21 @@ const {
 } = require("../utils/errors");
 const logger = require("../utils/logger");
 const { childHeaders, instrumentAgent } = require("../utils/tracePropagation");
+const { recordUpstreamCall } = require("../utils/requestContext");
 
 const NETWORK = process.env.STELLAR_NETWORK || "testnet";
 
-const UPSTREAM_MAX_SOCKETS = parseInt(process.env.UPSTREAM_MAX_SOCKETS, 10) || 50;
+function timeoutSetting(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer in milliseconds.`);
+  }
+  return value;
+}
+const HORIZON_TIMEOUT_MS = timeoutSetting("HORIZON_TIMEOUT_MS", 10000);
+const SOROBAN_RPC_TIMEOUT_MS = timeoutSetting("SOROBAN_RPC_TIMEOUT_MS", 15000);
+
+const UPSTREAM_MAX_SOCKETS = parseInt(/** @type {string} */ (process.env.UPSTREAM_MAX_SOCKETS), 10) || 50;
 
 const httpAgent = new http.Agent({
   keepAlive: true,
@@ -33,7 +44,7 @@ instrumentAgent(httpsAgent);
 for (const client of new Set([Horizon.AxiosClient, rpc.AxiosClient])) {
   if (!client || !client.interceptors) continue;
   client.interceptors.request.use((config) => {
-    config.headers = { ...config.headers, ...childHeaders() };
+    config.headers = /** @type {any} */ ({ ...config.headers, ...childHeaders() });
     return config;
   });
 }
@@ -49,13 +60,14 @@ const failover = createHorizonFailover({
   urls,
   stickyMs: Number.isFinite(parsedStickyMs) && parsedStickyMs >= 0 ? parsedStickyMs : 60000,
   createServer: (url) => {
+    /** @type {any} */
     let client;
     try {
-      client = new Horizon.Server(url, {
-        timeout: 5000,
+      client = new Horizon.Server(url, /** @type {any} */ ({
+        timeout: HORIZON_TIMEOUT_MS,
         httpAgent,
         httpsAgent
-      });
+      }));
     }
     catch { throw new Error("Unable to configure Horizon endpoint. Check the Horizon URL settings."); }
     if (typeof client.serverInfo !== "function") client.serverInfo = () => client.root();
@@ -79,8 +91,29 @@ async function fetchHorizon(path = "", options = {}) {
       url.username = "";
       url.password = "";
     }
-    const response = await fetch(url.toString(), { ...options, headers, signal: options.signal || AbortSignal.timeout(5000) });
+    const timeoutSignal = AbortSignal.timeout(HORIZON_TIMEOUT_MS);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+    const requestStartedAt = process.hrtime.bigint();
+    let response;
+    try {
+      response = await fetch(url.toString(), { ...options, headers, signal });
+    } catch (error) {
+      recordUpstreamCall({
+        method: options.method || "GET",
+        path: `${url.pathname}${url.search}`,
+        status: null,
+        durationMs: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
+      });
+      throw error;
+    }
+    recordUpstreamCall({
+      method: options.method || "GET",
+      path: `${url.pathname}${url.search}`,
+      status: response.status,
+      durationMs: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
+    });
     if (response.status >= 500) {
+      /** @type {import("../utils/errors").ApiError} */
       const error = new Error("Horizon request failed.");
       error.status = response.status;
       throw error;
@@ -102,7 +135,7 @@ if (NETWORK === "mainnet" && !sorobanRpcUrl) {
   );
 }
 
-const sorobanServer = sorobanRpcUrl ? new rpc.Server(sorobanRpcUrl, { httpAgent, httpsAgent }) : null;
+const sorobanServer = sorobanRpcUrl ? new rpc.Server(sorobanRpcUrl, /** @type {any} */ ({ timeout: SOROBAN_RPC_TIMEOUT_MS, httpAgent, httpsAgent })) : null;
 
 async function fetchAccountCreation(publicKey) {
   // Horizon wrapper logging: the shared logger automatically merges the
@@ -118,6 +151,7 @@ async function fetchAccountCreation(publicKey) {
       .call();
 
     if (!txResponse.records || txResponse.records.length === 0) {
+      /** @type {import("../utils/errors").ApiError} */
       const err = new Error("Account has no transaction history.");
       err.status = 404;
       throw err;
@@ -134,6 +168,7 @@ async function fetchAccountCreation(publicKey) {
     }
     if (err.status) throw err;
     if (isHorizonTimeoutError(err)) throw makeHorizonTimeoutError();
+    /** @type {import("../utils/errors").ApiError} */
     const serverErr = new Error("Unable to reach Stellar Horizon. Please try again.");
     serverErr.status = 500;
     throw serverErr;
@@ -142,19 +177,22 @@ async function fetchAccountCreation(publicKey) {
 
 async function fetchContract(contractId) {
   if (!sorobanServer) {
+    /** @type {import("../utils/errors").ApiError} */
     const err = new Error("Soroban RPC is not configured");
     err.status = 500;
     throw err;
   }
 
   try {
+    /** @type {any} */
     const contractData = await sorobanServer.getContractData(
       contractId,
       xdr.ScVal.scvLedgerKeyContractInstance()
     );
 
     const contractDataEntry = xdr.ContractDataEntry.fromXDR(contractData.xdr, "base64");
-    const instance = contractDataEntry.val().contractInstance();
+    /** @type {any} */
+    const instance = /** @type {any} */ (contractDataEntry.val()).contractInstance();
     const executable = instance.executable();
     const wasmHash = executable.wasm() ? executable.wasm().toString("hex") : null;
     const deployer = instance.deployer() ? instance.deployer().toString() : null;
@@ -165,14 +203,15 @@ async function fetchContract(contractId) {
     if (wasmHash) {
       const hashBuffer = Buffer.from(wasmHash, "hex");
       const contractCodeKey = xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: hashBuffer }));
-      const ledgerEntries = await sorobanServer.getLedgerEntries([contractCodeKey]);
+      /** @type {any} */
+      const ledgerEntries = await sorobanServer.getLedgerEntries(/** @type {any} */ ([contractCodeKey]));
       if (ledgerEntries && ledgerEntries.latestLedger) {
         currentLedger = ledgerEntries.latestLedger;
       }
       const entry = ledgerEntries && ledgerEntries.entries && ledgerEntries.entries[0];
       if (entry) {
         const ledgerEntry = xdr.LedgerEntry.fromXDR(entry.xdr, "base64");
-        const ttl = ledgerEntry.ext().v1().ttl();
+        const ttl = /** @type {any} */ (ledgerEntry.ext().v1()).ttl();
         expiryLedger = ledgerEntry.lastModifiedLedgerSeq() + ttl;
       }
     }
@@ -200,10 +239,12 @@ async function fetchContract(contractId) {
     };
   } catch (err) {
     if (err.status === 404 || err.code === -32602 || (err.message && err.message.toLowerCase().includes("not found"))) {
+      /** @type {import("../utils/errors").ApiError} */
       const notFound = new Error(`Contract ${contractId} not found`);
       notFound.status = 404;
       throw notFound;
     }
+    if (isHorizonTimeoutError(err)) throw makeHorizonTimeoutError();
     throw err;
   }
 }

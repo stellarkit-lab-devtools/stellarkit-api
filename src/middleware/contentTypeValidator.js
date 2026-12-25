@@ -16,6 +16,14 @@ function contentTypeValidator(req, res, next) {
     return next();
   }
 
+  const hasBody =
+    req.headers["transfer-encoding"] !== undefined ||
+    Number(req.headers["content-length"]) > 0;
+
+  if (!hasBody) {
+    return next();
+  }
+
   if (req.is("application/json")) {
     return next();
   }

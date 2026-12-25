@@ -19,32 +19,40 @@ const RATE_LIMIT_WINDOW_MS = parsePositiveInteger(
   DEFAULT_RATE_LIMIT_WINDOW_MS,
 );
 
-/**
- * Custom handler for rate limit exceeded.
- * Sets proper headers (Retry-After, X-RateLimit-*) and returns structured error response.
- *
- * @param {import('express').Request} req - Express request
- * @param {import('express').Response} res - Express response
- * @param {*} options - Rate limiter options
- */
-function rateLimitHandler(req, res, options) {
-  const retryAfterSeconds = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000);
+function getResetSeconds(info) {
+  if (info.resetTime instanceof Date) {
+    return Math.max(0, Math.ceil((info.resetTime.getTime() - Date.now()) / 1000));
+  }
+  return Math.ceil(RATE_LIMIT_WINDOW_MS / 1000);
+}
 
-  res.set("Retry-After", String(retryAfterSeconds));
-  res.set("X-RateLimit-Limit", String(options.max));
-  res.set("X-RateLimit-Remaining", "0");
-  res.set(
-    "X-RateLimit-Reset",
-    new Date(Date.now() + RATE_LIMIT_WINDOW_MS).toISOString(),
-  );
+function setRateLimitHeaders(req, res, max) {
+  const info = req.rateLimit || {};
+  const limit = info.limit || max;
+  const remaining = Math.max(0, info.remaining === undefined ? limit : info.remaining);
+  const resetSeconds = getResetSeconds(info);
+  const windowSeconds = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000);
 
+  res.set("RateLimit", `limit=${limit}, remaining=${remaining}, reset=${resetSeconds}`);
+  res.set("RateLimit-Policy", `${limit};w=${windowSeconds}`);
+  res.set("X-RateLimit-Limit", String(limit));
+  res.set("X-RateLimit-Remaining", String(remaining));
+  res.set("X-RateLimit-Reset", String(resetSeconds));
+  return { limit, remaining, resetSeconds };
+}
+
+function rateLimitHandler(req, res, max) {
+  const { resetSeconds } = setRateLimitHeaders(req, res, max);
+  const resetAt = new Date(Date.now() + resetSeconds * 1000).toISOString();
+
+  res.set("Retry-After", String(resetSeconds));
   res.status(429).json({
     success: false,
     error: {
       type: "RateLimitExceeded",
       message: "Too many requests, please try again later.",
-      retryAfter: retryAfterSeconds,
-      resetAt: new Date(Date.now() + RATE_LIMIT_WINDOW_MS).toISOString(),
+      retryAfter: resetSeconds,
+      resetAt,
     },
   });
 }
@@ -60,26 +68,8 @@ function rateLimitHandler(req, res, options) {
  */
 function createLimiter({ max, message, keyGenerator }) {
   const store = new rateLimit.MemoryStore();
-  const limiterHandler = (req, res, _next, _options) => {
-    const retryAfterSeconds = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000);
-
-    res.set("Retry-After", String(retryAfterSeconds));
-    res.set("X-RateLimit-Limit", String(max));
-    res.set("X-RateLimit-Remaining", "0");
-    res.set(
-      "X-RateLimit-Reset",
-      new Date(Date.now() + RATE_LIMIT_WINDOW_MS).toISOString(),
-    );
-
-    res.status(429).json({
-      success: false,
-      error: {
-        type: "RateLimitExceeded",
-        message: "Too many requests, please try again later.",
-        retryAfter: retryAfterSeconds,
-        resetAt: new Date(Date.now() + RATE_LIMIT_WINDOW_MS).toISOString(),
-      },
-    });
+  const limiterHandler = (req, res) => {
+    rateLimitHandler(req, res, max);
   };
 
   const limiter = rateLimit({
@@ -95,8 +85,13 @@ function createLimiter({ max, message, keyGenerator }) {
       return path === "/usage" || path === "/health" || path === "/health/live" || path === "/health/ready";
     },
   });
-  limiter.readUsage = async (req) => {
-    const key = keyGenerator ? keyGenerator(req) : clientKey(req.ip);
+  const middleware = (req, res, next) => limiter(req, res, (error) => {
+    if (error) return next(error);
+    setRateLimitHeaders(req, res, max);
+    next();
+  });
+  middleware.readUsage = async (req) => {
+    const key = keyGenerator ? keyGenerator(req) : req.ip;
     const entry = await store.get(key);
     const active = entry && entry.resetTime.getTime() > Date.now();
     const used = active ? entry.totalHits : 0;
@@ -107,7 +102,8 @@ function createLimiter({ max, message, keyGenerator }) {
       resetsAt: (active ? entry.resetTime : new Date(Date.now() + RATE_LIMIT_WINDOW_MS)).toISOString(),
     };
   };
-  return limiter;
+  middleware.resetKey = limiter.resetKey;
+  return middleware;
 }
 
 const GLOBAL_MAX = parsePositiveInteger(

@@ -7,6 +7,8 @@
  *
  * Exempt:
  *   - /stream/* routes (Server-Sent Events are intentionally long-lived)
+ *   - /account/:id/changes long-poll routes (and any request flagged with
+ *     `req.isLongPoll` by the route itself)
  *   - WebSocket upgrade requests
  *
  * The timer is cleared on both `finish` and `close`, and a `timedOut` flag is
@@ -21,12 +23,23 @@ function parseTimeoutMs(value) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_TIMEOUT_MS;
 }
 
+const LONG_POLL_PATH = /^\/account\/[^/]+\/changes\/?$/;
+
+function isLongPollPath(path) {
+  if (typeof path !== "string") return false;
+  const withoutQuery = path.split("?")[0];
+  return LONG_POLL_PATH.test(withoutQuery);
+}
+
 function createRequestTimeout({ timeoutMs = parseTimeoutMs(process.env.REQUEST_TIMEOUT_MS) } = {}) {
   return function requestTimeout(req, res, next) {
-    // Streaming and WebSocket upgrades are deliberately long-lived.
+    // Streaming, long-poll and WebSocket upgrades are deliberately long-lived.
     if (
       (req.path && req.path.startsWith("/stream")) ||
       (req.originalUrl && req.originalUrl.startsWith("/stream")) ||
+      req.isLongPoll === true ||
+      isLongPollPath(req.path) ||
+      isLongPollPath(req.originalUrl) ||
       (req.headers && typeof req.headers.upgrade === "string") ||
       (req.headers && req.headers.upgrade === "websocket")
     ) {
@@ -95,3 +108,4 @@ const requestTimeout = createRequestTimeout();
 module.exports = requestTimeout;
 module.exports.createRequestTimeout = createRequestTimeout;
 module.exports.DEFAULT_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
+module.exports.isLongPollPath = isLongPollPath;
