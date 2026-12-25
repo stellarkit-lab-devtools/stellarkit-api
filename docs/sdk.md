@@ -6,6 +6,28 @@ The SDK wraps the [StellarKit API](https://github.com/stellarkit-lab-devtools/st
 
 ---
 
+## Generated API reference
+
+The full API reference in [docs/sdk-api/](sdk-api/) is generated from the JSDoc comments on the SDK's public exports (`sdk/stellarkit-client.ts` and `sdk/soroban.ts`). Do not edit it by hand.
+
+Regenerate it whenever you add, remove or change a public method, type or doc comment:
+
+```bash
+cd sdk
+npm install          # first time only: installs typedoc and typedoc-plugin-markdown
+npm run docs:sdk     # writes ../docs/sdk-api/
+```
+
+`docs:sdk` fails if any public export has no doc comment, because `typedoc.json` turns on `validation.notDocumented` and `treatWarningsAsErrors`. Add the missing JSDoc and run it again.
+
+To check that the committed reference matches the code, run:
+
+```bash
+npm run docs:sdk:check
+```
+
+This regenerates the reference into a temporary directory and exits with code 1 if the result differs from `docs/sdk-api/`. If it fails, run `npm run docs:sdk` and commit the result. Both commands run locally; neither runs in CI.
+
 ## Installation
 
 ```bash
