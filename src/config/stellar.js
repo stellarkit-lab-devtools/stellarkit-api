@@ -9,8 +9,19 @@ const {
   isHorizonTimeoutError,
 } = require("../utils/errors");
 const logger = require("../utils/logger");
+const { childHeaders, instrumentAgent } = require("../utils/tracePropagation");
 
 const NETWORK = process.env.STELLAR_NETWORK || "testnet";
+
+function timeoutSetting(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer in milliseconds.`);
+  }
+  return value;
+}
+const HORIZON_TIMEOUT_MS = timeoutSetting("HORIZON_TIMEOUT_MS", 10000);
+const SOROBAN_RPC_TIMEOUT_MS = timeoutSetting("SOROBAN_RPC_TIMEOUT_MS", 15000);
 
 const UPSTREAM_MAX_SOCKETS = parseInt(process.env.UPSTREAM_MAX_SOCKETS, 10) || 50;
 
@@ -25,6 +36,17 @@ const httpsAgent = new https.Agent({
   keepAliveMsecs: 30000,
   maxSockets: UPSTREAM_MAX_SOCKETS
 });
+instrumentAgent(httpAgent);
+instrumentAgent(httpsAgent);
+
+// SDK shared Axios clients also cover versions that use their own agents.
+for (const client of new Set([Horizon.AxiosClient, rpc.AxiosClient])) {
+  if (!client || !client.interceptors) continue;
+  client.interceptors.request.use((config) => {
+    config.headers = { ...config.headers, ...childHeaders() };
+    return config;
+  });
+}
 
 const HORIZON_URLS = {
   testnet: "https://horizon-testnet.stellar.org",
@@ -40,7 +62,7 @@ const failover = createHorizonFailover({
     let client;
     try {
       client = new Horizon.Server(url, {
-        timeout: 5000,
+        timeout: HORIZON_TIMEOUT_MS,
         httpAgent,
         httpsAgent
       });
@@ -61,13 +83,15 @@ const horizonUrl = publicUrl.toString().replace(/\/$/, "");
 async function fetchHorizon(path = "", options = {}) {
   return failover.request(async (_client, base) => {
     const url = new URL(`${base.replace(/\/$/, "")}/${path.replace(/^\//, "")}`);
-    const headers = { ...options.headers };
+    const headers = { ...options.headers, ...childHeaders() };
     if (url.username || url.password) {
       headers.Authorization = `Basic ${Buffer.from(`${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`).toString("base64")}`;
       url.username = "";
       url.password = "";
     }
-    const response = await fetch(url.toString(), { ...options, headers, signal: options.signal || AbortSignal.timeout(5000) });
+    const timeoutSignal = AbortSignal.timeout(HORIZON_TIMEOUT_MS);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+    const response = await fetch(url.toString(), { ...options, headers, signal });
     if (response.status >= 500) {
       const error = new Error("Horizon request failed.");
       error.status = response.status;
@@ -90,7 +114,7 @@ if (NETWORK === "mainnet" && !sorobanRpcUrl) {
   );
 }
 
-const sorobanServer = sorobanRpcUrl ? new rpc.Server(sorobanRpcUrl, { httpAgent, httpsAgent }) : null;
+const sorobanServer = sorobanRpcUrl ? new rpc.Server(sorobanRpcUrl, { timeout: SOROBAN_RPC_TIMEOUT_MS, httpAgent, httpsAgent }) : null;
 
 async function fetchAccountCreation(publicKey) {
   // Horizon wrapper logging: the shared logger automatically merges the
@@ -192,6 +216,7 @@ async function fetchContract(contractId) {
       notFound.status = 404;
       throw notFound;
     }
+    if (isHorizonTimeoutError(err)) throw makeHorizonTimeoutError();
     throw err;
   }
 }

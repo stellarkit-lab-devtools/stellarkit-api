@@ -98,6 +98,7 @@ function requestLogger(req, res, next) {
       const safeIp = typeof ip === "string" ? ip : "unknown";
 
       const fields = {
+        ...(req.trace ? { traceId: req.trace.traceId, spanId: req.trace.spanId } : {}),
         requestId,
         method,
         path: path.length > 2048 ? path.substring(0, 2048) + "... [truncated]" : path,

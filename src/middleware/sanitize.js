@@ -7,41 +7,19 @@
  */
 
 const MAX_PARAM_LENGTH = 500;
-const MAX_ROUTE_PARAM_LENGTH = 100;
-const ROUTE_PARAM_INJECTION_PATTERN = /[<>'";]|--/;
-
-function invalidRouteParamResponse(res, message) {
-  return res.status(400).json({
-    success: false,
-    error: {
-      type: "InvalidParameter",
-      message,
-    },
-  });
-}
-
-function validateRouteParam(value) {
-  if (typeof value !== "string") return null;
-  if (value.length > MAX_ROUTE_PARAM_LENGTH) {
-    return `Route parameter exceeds maximum allowed length of ${MAX_ROUTE_PARAM_LENGTH} characters.`;
-  }
-  if (ROUTE_PARAM_INJECTION_PATTERN.test(value)) {
-    return "Route parameter contains disallowed characters.";
-  }
-  return null;
-}
+const MAX_TX_ENVELOPE_LENGTH = 64 * 1024;
 
 function sanitizeString(value) {
   return value.trim().replace(/\0/g, "");
 }
 
-function validateMaxLengthOnString(value, res) {
-  if (value.length > MAX_PARAM_LENGTH) {
+function validateMaxLengthOnString(value, res, maxLength = MAX_PARAM_LENGTH) {
+  if (value.length > maxLength) {
     res.status(400).json({
       success: false,
       error: {
         type: "ValidationError",
-        message: `Input exceeds maximum allowed length of ${MAX_PARAM_LENGTH} characters.`,
+        message: `Input exceeds maximum allowed length of ${maxLength} characters.`,
       },
     });
     return false;
@@ -49,9 +27,10 @@ function validateMaxLengthOnString(value, res) {
   return true;
 }
 
-function sanitizeAny(value, res) {
+function sanitizeAny(value, res, allowEnvelopeSize = false) {
   if (typeof value === "string") {
-    if (!validateMaxLengthOnString(value, res)) return { aborted: true };
+    const maxLength = allowEnvelopeSize ? MAX_TX_ENVELOPE_LENGTH : MAX_PARAM_LENGTH;
+    if (!validateMaxLengthOnString(value, res, maxLength)) return { aborted: true };
     return sanitizeString(value);
   }
 
@@ -68,7 +47,7 @@ function sanitizeAny(value, res) {
   if (value && typeof value === "object") {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      const sanitized = sanitizeAny(v, res);
+      const sanitized = sanitizeAny(v, res, allowEnvelopeSize && k === "envelope");
       if (sanitized && sanitized.aborted) return { aborted: true };
       out[k] = sanitized;
     }
@@ -79,23 +58,32 @@ function sanitizeAny(value, res) {
 }
 
 function sanitize(req, res, next) {
-  const sources = [req.query || null, req.body || null];
+  const isTxDecodeRequest = req.method === "POST" && req.path === "/tx/decode";
+  const sources = [
+    req.params || null,
+    req.query || null,
+    req.body || null,
+  ];
 
   // Validate max-length for any string field first (without mutating)
-  function walkValidate(value) {
+  function walkValidate(value, allowEnvelopeSize = false) {
     if (typeof value === "string") {
-      return value.length <= MAX_PARAM_LENGTH;
+      return value.length <= (allowEnvelopeSize ? MAX_TX_ENVELOPE_LENGTH : MAX_PARAM_LENGTH);
     }
     if (Array.isArray(value)) {
-      return value.every(walkValidate);
+      return value.every((item) => walkValidate(item));
     }
     if (value && typeof value === "object") {
-      return Object.values(value).every(walkValidate);
+      return Object.entries(value).every(([key, entry]) =>
+        walkValidate(entry, allowEnvelopeSize && key === "envelope")
+      );
     }
     return true;
   }
 
-  const allOk = sources.every((src) => (src ? walkValidate(src) : true));
+  const allOk = sources.every((src) =>
+    src ? walkValidate(src, isTxDecodeRequest && src === req.body) : true
+  );
   if (!allOk) {
     return res.status(400).json({
       success: false,
@@ -131,7 +119,7 @@ function sanitize(req, res, next) {
 
   // Sanitize req.body (strings only; recursively handles objects/arrays)
   if (req.body && typeof req.body === "object") {
-    const sanitized = sanitizeAny(req.body, res);
+    const sanitized = sanitizeAny(req.body, res, isTxDecodeRequest);
     if (sanitized && sanitized.aborted) return;
     req.body = sanitized;
   }

@@ -54,7 +54,7 @@ const { formatLedgerSequence } = require("../utils/formatLedgerSequence");
 
 
 const axios = require("axios");
-const { Asset, scValToNative, xdr } = require("@stellar/stellar-sdk");
+const { Asset, StrKey } = require("@stellar/stellar-sdk");
 const { normalizeAsset, normalizeAssetFromString } = require("../utils/asset");
 const { isNativeAsset, isNonNativeAsset } = require("../utils/assetHelpers");
 const {
@@ -136,6 +136,104 @@ function normalizeSignerType(type) {
   }
 
   return type || "unknown";
+}
+
+const LOW_THRESHOLD_OPERATIONS = new Set([
+  "allow_trust",
+  "bump_sequence",
+  "set_trust_line_flags",
+]);
+const KNOWN_OPERATION_TYPES = new Set([
+  ...LOW_THRESHOLD_OPERATIONS,
+  "account_merge",
+  "begin_sponsoring_future_reserves",
+  "change_trust",
+  "claim_claimable_balance",
+  "clawback",
+  "clawback_claimable_balance",
+  "create_account",
+  "create_claimable_balance",
+  "create_passive_sell_offer",
+  "end_sponsoring_future_reserves",
+  "extend_footprint_ttl",
+  "inflation",
+  "invoke_host_function",
+  "liquidity_pool_deposit",
+  "liquidity_pool_withdraw",
+  "manage_buy_offer",
+  "manage_data",
+  "manage_sell_offer",
+  "path_payment_strict_receive",
+  "path_payment_strict_send",
+  "payment",
+  "restore_footprint",
+  "revoke_sponsorship",
+  "set_options",
+]);
+const HIGH_THRESHOLD_SET_OPTIONS = new Set([
+  "masterWeight",
+  "master_weight",
+  "lowThreshold",
+  "low_threshold",
+  "medThreshold",
+  "med_threshold",
+  "mediumThreshold",
+  "medium_threshold",
+  "highThreshold",
+  "high_threshold",
+  "signer",
+]);
+
+function normalizeOperationType(type) {
+  return type
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/-/g, "_")
+    .toLowerCase();
+}
+
+function operationThresholdLevel(operation) {
+  const type = normalizeOperationType(operation.type);
+  if (!KNOWN_OPERATION_TYPES.has(type)) return null;
+  if (LOW_THRESHOLD_OPERATIONS.has(type)) return "low";
+  if (type === "account_merge") return "high";
+  if (type === "set_options") {
+    const options = operation.options && typeof operation.options === "object"
+      ? { ...operation, ...operation.options }
+      : operation;
+    if (
+      [...HIGH_THRESHOLD_SET_OPTIONS].some(
+        (key) =>
+          Object.prototype.hasOwnProperty.call(options, key) &&
+          options[key] !== null &&
+          options[key] !== undefined,
+      )
+    ) {
+      return "high";
+    }
+  }
+  return "medium";
+}
+
+function containsSecretOrSignature(value) {
+  if (typeof value === "string") {
+    return StrKey.isValidEd25519SecretSeed(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsSecretOrSignature);
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(
+      ([key, entry]) => /secret|signature/i.test(key) || containsSecretOrSignature(entry),
+    );
+  }
+  return false;
+}
+
+function sendAuthorizationCheckError(res, type, message) {
+  return res.status(400).json({
+    success: false,
+    error: { type, message },
+  });
 }
 
 function normalizeSigningKeysResponse(account) {
@@ -8418,43 +8516,169 @@ router.get("/:id/offers-summary", async (req, res, next) => {
   }
 });
 
-const HEATMAP_DAY_NAMES = [
-  "sunday",
-  "monday",
-  "tuesday",
-  "wednesday",
-  "thursday",
-  "friday",
-  "saturday",
-];
+router.post("/:id/authorization-check", async (req, res, next) => {
+  const { id } = req.params;
+  const body = req.body;
 
-const ACTIVITY_HEATMAP_PAGE_SIZE = 200;
-const ACTIVITY_HEATMAP_MAX_PAGES = 10;
+  if (
+    StrKey.isValidEd25519SecretSeed(id) ||
+    containsSecretOrSignature(body)
+  ) {
+    return sendAuthorizationCheckError(
+      res,
+      "SensitiveInputNotAccepted",
+      "Provide public keys only; secret keys and signatures are not accepted.",
+    );
+  }
 
-/**
- * GET /account/:id/activity-heatmap?days=30
- *
- * Returns a 7x24 matrix of transaction counts by day of week and hour of day
- * (UTC), computed from the account's recent transaction history.
- *
- * Query params:
- *   - days (integer, default: 30) — lookback window in days
- *
- * Response shape:
- *   {
- *     accountId,
- *     heatmap: { monday: [24 numbers], ..., sunday: [24 numbers] },
- *     peakDay: string | null,
- *     peakHour: number | null,
- *     totalAnalysed: number
- *   }
- *
- * Returns 404 when the account does not exist.
- *
- * @example
- * GET /account/GABC.../activity-heatmap?days=7
- */
-router.get("/:id/activity-heatmap", async (req, res, next) => {
+  try {
+    validateAccountId(id);
+  } catch {
+    return sendAuthorizationCheckError(
+      res,
+      "InvalidAccountId",
+      "The account ID must be a valid Stellar public key.",
+    );
+  }
+
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    !Array.isArray(body.signers) ||
+    !Array.isArray(body.operations) ||
+    body.operations.length === 0
+  ) {
+    return sendAuthorizationCheckError(
+      res,
+      "InvalidAuthorizationCheck",
+      "Request body must include signers and at least one operation.",
+    );
+  }
+
+  const uniqueSigners = [];
+  const seenSigners = new Set();
+  for (const key of body.signers) {
+    if (typeof key !== "string" || !StrKey.isValidEd25519PublicKey(key)) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidPublicKey",
+        "signers must contain only valid Stellar public keys.",
+      );
+    }
+    if (!seenSigners.has(key)) {
+      uniqueSigners.push(key);
+      seenSigners.add(key);
+    }
+  }
+
+  const operationInputs = [];
+  for (const operation of body.operations) {
+    if (
+      !operation ||
+      typeof operation !== "object" ||
+      Array.isArray(operation) ||
+      typeof operation.type !== "string"
+    ) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidOperation",
+        "Each operation must be an object with a supported type.",
+      );
+    }
+    if (
+      operation.options !== undefined &&
+      (!operation.options || typeof operation.options !== "object" || Array.isArray(operation.options))
+    ) {
+      return sendAuthorizationCheckError(
+        res,
+        "InvalidOperation",
+        "set_options options must be an object.",
+      );
+    }
+
+    const operationSources = [
+      operation.source,
+      operation.sourceAccount,
+      operation.source_account,
+    ].filter((source) => source !== undefined && source !== null);
+    if (operationSources.some((source) => source !== id)) {
+      return sendAuthorizationCheckError(
+        res,
+        "DifferentOperationSource",
+        "Operations with a different source account are not supported; use the authorization-check endpoint for that source account.",
+      );
+    }
+
+    const thresholdLevel = operationThresholdLevel(operation);
+    if (!thresholdLevel) {
+      return sendAuthorizationCheckError(
+        res,
+        "UnsupportedOperation",
+        "An operation has an unsupported Stellar operation type.",
+      );
+    }
+    operationInputs.push({
+      type: normalizeOperationType(operation.type),
+      sourceAccount: id,
+      thresholdLevel,
+    });
+  }
+
+  try {
+    const account = await server.loadAccount(id);
+    const signersByKey = new Map(
+      (account.signers || []).map((signer) => [signer.key, Number(signer.weight) || 0]),
+    );
+    const matchedSigners = [];
+    const ignoredKeys = [];
+    for (const key of uniqueSigners) {
+      if (signersByKey.has(key)) {
+        matchedSigners.push({ key, weight: signersByKey.get(key) });
+      } else {
+        ignoredKeys.push(key);
+      }
+    }
+
+    const thresholds = {
+      low: Number(account.thresholds?.low_threshold ?? 0),
+      medium: Number(account.thresholds?.med_threshold ?? 0),
+      high: Number(account.thresholds?.high_threshold ?? 0),
+    };
+    const suppliedWeight = matchedSigners.reduce(
+      (total, signer) => total + signer.weight,
+      0,
+    );
+    const hasNonZeroSigner = matchedSigners.some((signer) => signer.weight > 0);
+    const evaluatedOperations = operationInputs.map((operation) => {
+      const requiredWeight = thresholds[operation.thresholdLevel];
+      return {
+        ...operation,
+        requiredWeight,
+        suppliedWeight,
+        authorized: suppliedWeight >= requiredWeight && hasNonZeroSigner,
+      };
+    });
+    const requiredWeight = Math.max(
+      ...evaluatedOperations.map((operation) => operation.requiredWeight),
+    );
+
+    return success(res, {
+      accountId: id,
+      authorized: suppliedWeight >= requiredWeight && hasNonZeroSigner,
+      requiredWeight,
+      suppliedWeight,
+      thresholds,
+      operations: evaluatedOperations,
+      matchedSigners,
+      ignoredKeys,
+    });
+  } catch (err) {
+    handleAccountNotFound(err, next, id);
+  }
+});
+
+router.post("/:id/multisig-plan", async (req, res, next) => {
   try {
     const { id } = req.params;
     validateAccountId(id);
@@ -9455,6 +9679,277 @@ const DATA_ENTRY_HISTORY_CACHE_TTL = 60; // seconds
  *   GET /account/GABC.../data-entry-history?key=settings&limit=100
  *   GET /account/GABC.../data-entry-history?decoded=false
  */
+// ---------------------------------------------------------------------------
+// Long-poll change feed (GET /account/:id/changes)
+// ---------------------------------------------------------------------------
+
+const LONGPOLL_DEFAULT_POLL_INTERVAL_MS = 2000;
+const LONGPOLL_JITTER_RATIO = 0.2;
+
+function parseLongPollPositiveInt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+    return null;
+  }
+  return parsed;
+}
+
+function getLongPollConfig() {
+  const maxWaitRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_WAIT_SECONDS,
+    25,
+  );
+  const maxPerIpRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_PER_IP,
+    5,
+  );
+  const maxTotalRaw = parseLongPollPositiveInt(
+    process.env.LONGPOLL_MAX_TOTAL,
+    200,
+  );
+  return {
+    maxWaitSeconds: maxWaitRaw === null ? 25 : maxWaitRaw,
+    maxPerIp: maxPerIpRaw === null ? 5 : maxPerIpRaw,
+    maxTotal: maxTotalRaw === null ? 200 : maxTotalRaw,
+  };
+}
+
+// In-process counters for concurrent long-poll requests.
+const longPollActiveByIp = new Map();
+let longPollActiveTotal = 0;
+
+function longPollClientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.length > 0) {
+    return forwarded.split(",")[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+function acquireLongPollSlot(ip, config) {
+  const currentForIp = longPollActiveByIp.get(ip) || 0;
+  if (currentForIp >= config.maxPerIp || longPollActiveTotal >= config.maxTotal) {
+    return false;
+  }
+  longPollActiveByIp.set(ip, currentForIp + 1);
+  longPollActiveTotal += 1;
+  return true;
+}
+
+function releaseLongPollSlot(ip) {
+  const currentForIp = longPollActiveByIp.get(ip) || 0;
+  if (currentForIp <= 1) {
+    longPollActiveByIp.delete(ip);
+  } else {
+    longPollActiveByIp.set(ip, currentForIp - 1);
+  }
+  if (longPollActiveTotal > 0) longPollActiveTotal -= 1;
+}
+
+function longPollSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      resolve();
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function longPollJitteredInterval() {
+  const jitter =
+    LONGPOLL_DEFAULT_POLL_INTERVAL_MS * LONGPOLL_JITTER_RATIO * (Math.random() * 2 - 1);
+  return Math.max(250, Math.round(LONGPOLL_DEFAULT_POLL_INTERVAL_MS + jitter));
+}
+
+/**
+ * GET /account/:id/changes
+ *
+ * Long-poll change feed. Returns effects for the account that occurred after
+ * ?cursor=, in ascending order, normalised like the effects endpoint.
+ *
+ * Query params:
+ *   - cursor (string, optional) — effect paging token to resume from; "now"
+ *     returns an empty change list plus the latest cursor.
+ *   - wait   (integer seconds, default 0, capped by LONGPOLL_MAX_WAIT_SECONDS)
+ *
+ * Response: { changes, nextCursor, waited }
+ */
+router.get("/:id/changes", async (req, res, next) => {
+  const { id } = req.params;
+  let slotAcquired = false;
+  let clientIp = null;
+
+  try {
+    validateAccountId(id);
+
+    // Long-polls must never be served from cache and must not be cut short by
+    // the global request-timeout middleware.
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.set("Pragma", "no-cache");
+    res.set("Expires", "0");
+    req.skipRequestTimeout = true;
+    req.isLongPoll = true;
+
+    const config = getLongPollConfig();
+
+    const rawWait = req.query.wait;
+    let waitSeconds = 0;
+    if (rawWait !== undefined && rawWait !== "") {
+      const parsedWait = Number(rawWait);
+      if (!Number.isFinite(parsedWait) || parsedWait < 0) {
+        const err = new Error(
+          "Query parameter 'wait': must be a non-negative number of seconds.",
+        );
+        err.isValidation = true;
+        err.status = 400;
+        err.field = "wait";
+        err.receivedValue = String(rawWait);
+        err.expectedFormat = "non-negative integer (seconds)";
+        throw err;
+      }
+      waitSeconds = Math.min(Math.floor(parsedWait), config.maxWaitSeconds);
+    }
+
+    const rawCursor = req.query.cursor;
+    let cursor = null;
+    let cursorIsNow = false;
+    if (rawCursor !== undefined && rawCursor !== "") {
+      const cursorStr = String(rawCursor);
+      if (cursorStr.toLowerCase() === "now") {
+        cursorIsNow = true;
+      } else if (!/^[0-9]+(-[0-9]+)?$/.test(cursorStr)) {
+        const err = new Error(
+          "Query parameter 'cursor': must be a valid effect paging token or 'now'.",
+        );
+        err.isValidation = true;
+        err.status = 400;
+        err.field = "cursor";
+        err.receivedValue = cursorStr;
+        err.expectedFormat = "effect paging token or 'now'";
+        throw err;
+      } else {
+        cursor = cursorStr;
+      }
+    }
+
+    clientIp = longPollClientIp(req);
+    if (!acquireLongPollSlot(clientIp, config)) {
+      const err = new Error("Too many concurrent long-poll requests.");
+      err.status = 429;
+      err.type = "TooManyLongPolls";
+      err.code = "TooManyLongPolls";
+      return res.status(429).json({
+        success: false,
+        error: {
+          type: "TooManyLongPolls",
+          code: "TooManyLongPolls",
+          message: err.message,
+        },
+      });
+    }
+    slotAcquired = true;
+
+    // Verify the account exists before waiting.
+    await withHorizonTiming(req, () => server.loadAccount(id));
+
+    const startedAt = Date.now();
+    const deadline = startedAt + waitSeconds * 1000;
+
+    const abortController = new AbortController();
+    let disconnected = false;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        disconnected = true;
+        abortController.abort();
+      }
+    };
+    req.on("aborted", onClose);
+    res.on("close", onClose);
+
+    const fetchLatestCursor = async () => {
+      const page = await withHorizonTiming(req, () =>
+        server.effects().forAccount(id).order("desc").limit(1).call(),
+      );
+      const latest = (page.records || [])[0];
+      return latest ? latest.paging_token : null;
+    };
+
+    if (cursorIsNow) {
+      const latestCursor = await fetchLatestCursor();
+      req.off("aborted", onClose);
+      res.off("close", onClose);
+      return success(res, {
+        changes: [],
+        nextCursor: latestCursor,
+        waited: Date.now() - startedAt,
+      });
+    }
+
+    let changes = [];
+    let nextCursor = cursor;
+
+    const pollOnce = async () => {
+      let query = server.effects().forAccount(id).order("asc").limit(200);
+      if (cursor) query = query.cursor(cursor);
+      const page = await withHorizonTiming(req, () => query.call());
+      const records = page.records || [];
+      if (records.length > 0) {
+        changes = records.map((effect) => normalizeEffect(effect));
+        nextCursor = records[records.length - 1].paging_token;
+      }
+      return records.length > 0;
+    };
+
+    // Immediate first poll so changes already present are returned without delay.
+    let found = await pollOnce();
+
+    while (!found && !disconnected && Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const sleepMs = Math.min(longPollJitteredInterval(), remaining);
+      await longPollSleep(sleepMs, abortController.signal);
+      if (disconnected || abortController.signal.aborted) break;
+      if (Date.now() >= deadline) break;
+      found = await pollOnce();
+    }
+
+    req.off("aborted", onClose);
+    res.off("close", onClose);
+
+    if (disconnected) {
+      return;
+    }
+
+    return success(res, {
+      changes,
+      nextCursor,
+      waited: Date.now() - startedAt,
+    });
+  } catch (err) {
+    if (err && err.isValidation) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: err.type || "ValidationError",
+          message: err.message,
+        },
+      });
+    }
+    handleAccountNotFound(err, next, id);
+  } finally {
+    if (slotAcquired && clientIp !== null) {
+      releaseLongPollSlot(clientIp);
+    }
+  }
+});
+
 router.get("/:id/data-entry-history", async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -9816,6 +10311,155 @@ router.get("/:id/claimable-balance-eligibility", async (req, res, next) => {
     return success(res, data);
   } catch (err) {
     next(err);
+  }
+});
+
+/**
+ * GET /account/:id/can-trust/:assetCode/:assetIssuer
+ *
+ * Answers whether an account can open a trustline for a given asset right now,
+ * and what would happen next (issuer authorisation, revocability, clawback).
+ *
+ * Blockers:
+ *   - issuer_missing       — the issuer account does not exist on the network
+ *   - already_trusted      — the account already holds a trustline for the asset
+ *   - insufficient_reserve — spendable XLM is below one base reserve plus the fee
+ *   - subentry_limit       — the account already has 1000 subentries
+ *
+ * Warnings:
+ *   - issuer_must_authorize — the issuer has AUTH_REQUIRED set
+ *   - issuer_can_revoke     — the issuer has AUTH_REVOCABLE set
+ *   - clawback_enabled      — the issuer has AUTH_CLAWBACK_ENABLED set
+ *
+ * Returns 400 for a native asset or an invalid asset code/issuer, and 404 when
+ * the account does not exist.
+ *
+ * @example
+ *   GET /account/GABC.../can-trust/USDC/GA5Z...
+ */
+const MAX_SUBENTRIES = 1000;
+
+router.get("/:id/can-trust/:assetCode/:assetIssuer", async (req, res, next) => {
+  try {
+    const { id, assetCode, assetIssuer } = req.params;
+    validateAccountId(id);
+
+    const code = String(assetCode || "").trim();
+    const issuer = String(assetIssuer || "").trim();
+
+    if (
+      code.toLowerCase() === "xlm" ||
+      code.toLowerCase() === "native" ||
+      issuer.toLowerCase() === "native"
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: "Native assets cannot be trusted; a trustline is not required for XLM.",
+        },
+      });
+    }
+
+    validateAssetCode(code);
+    validateAccountId(issuer);
+
+    const account = await withHorizonTiming(req, () => server.loadAccount(id));
+
+    // Latest ledger supplies the current base reserve.
+    let baseReserveStroops = 5000000;
+    try {
+      const ledgers = await withHorizonTiming(req, () =>
+        server.ledgers().order("desc").limit(1).call(),
+      );
+      const latest = ledgers && ledgers.records && ledgers.records[0];
+      if (latest && latest.base_reserve_in_stroops !== undefined) {
+        baseReserveStroops = Number(latest.base_reserve_in_stroops);
+      } else if (latest && latest.base_reserve !== undefined) {
+        baseReserveStroops = Math.round(Number(latest.base_reserve) * 1e7);
+      }
+    } catch (_) {
+      // Fall back to the protocol default base reserve.
+    }
+
+    // Base fee (in stroops) for the change_trust operation.
+    let baseFeeStroops = 100;
+    try {
+      const feeStats = await withHorizonTiming(req, () => server.feeStats());
+      const fee = Number(
+        feeStats && feeStats.last_ledger_base_fee !== undefined
+          ? feeStats.last_ledger_base_fee
+          : feeStats && feeStats.base_fee,
+      );
+      if (Number.isFinite(fee) && fee > 0) baseFeeStroops = fee;
+    } catch (_) {
+      // Fall back to the protocol default base fee.
+    }
+
+    const nativeBalance = (account.balances || []).find((b) => isNativeAsset(b));
+    const totalXlmStroops = nativeBalance
+      ? Math.round(Number(nativeBalance.balance || 0) * 1e7)
+      : 0;
+    const sellingLiabilitiesStroops = nativeBalance
+      ? Math.round(Number(nativeBalance.selling_liabilities || 0) * 1e7)
+      : 0;
+
+    const subentryCount = Number(account.subentry_count || 0);
+    // An account holds two base reserves (itself + the account entry).
+    const minimumReserveStroops =
+      baseReserveStroops * 2 + baseReserveStroops * subentryCount;
+    const spendableStroops = Math.max(
+      0,
+      totalXlmStroops - sellingLiabilitiesStroops - minimumReserveStroops,
+    );
+
+    const requiredStroops = baseReserveStroops + baseFeeStroops;
+
+    const blockers = [];
+
+    // Issuer must exist.
+    let issuerAccount = null;
+    try {
+      issuerAccount = await withHorizonTiming(req, () => server.loadAccount(issuer));
+    } catch (err) {
+      if (err && err.response && err.response.status === 404) {
+        issuerAccount = null;
+      } else if (err && err.isAccountNotFound) {
+        issuerAccount = null;
+      } else {
+        throw err;
+      }
+    }
+    if (!issuerAccount) blockers.push("issuer_missing");
+
+    // Already trusted?
+    const alreadyTrusted = (account.balances || []).some(
+      (b) =>
+        isNonNativeAsset(b) &&
+        String(b.asset_code || "").toUpperCase() === code.toUpperCase() &&
+        b.asset_issuer === issuer,
+    );
+    if (alreadyTrusted) blockers.push("already_trusted");
+
+    if (spendableStroops < requiredStroops) blockers.push("insufficient_reserve");
+    if (subentryCount >= MAX_SUBENTRIES) blockers.push("subentry_limit");
+
+    const warnings = [];
+    const issuerFlags = (issuerAccount && issuerAccount.flags) || {};
+    if (issuerFlags.auth_required) warnings.push("issuer_must_authorize");
+    if (issuerFlags.auth_revocable) warnings.push("issuer_can_revoke");
+    if (issuerFlags.auth_clawback_enabled) warnings.push("clawback_enabled");
+
+    return success(res, {
+      canTrust: blockers.length === 0,
+      blockers,
+      warnings,
+      requiredXLM: parseStellarAmount(requiredStroops),
+      spendableXLM: parseStellarAmount(spendableStroops),
+      issuerRequiresAuthorization: !!issuerFlags.auth_required,
+    });
+  } catch (err) {
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 

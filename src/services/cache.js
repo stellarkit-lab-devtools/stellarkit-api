@@ -1,6 +1,7 @@
 const NodeCache = require("node-cache");
 const logger = require("../utils/logger");
 const { getCoalescedRequests } = require("../utils/singleFlight");
+const { recordCacheStatus } = require("../utils/serverTiming");
 
 // LRU cache enforcement constants
 const CACHE_MAX_ENTRIES = parseInt(process.env.CACHE_MAX_ENTRIES, 10) || 5000;
@@ -61,6 +62,8 @@ class CacheService {
     // natural TTL expiry which node-cache handles internally and never routes
     // through this method.
     this.evictions = 0;
+    // Counts requests served from the AccountNotFound negative cache.
+    this.negativeHits = 0;
 
     // Opt-in stale-while-revalidate window (milliseconds). 0 disables SWR.
     // Configured through CACHE_SWR_MS; see src/config/cacheConfig.js.
@@ -76,6 +79,9 @@ class CacheService {
 
     // Track last access time for each key to enable LRU eviction
     this.accessOrder = new Map();
+
+    // Count cache hits served from the negative (not-found) cache.
+    this.negativeHits = 0;
   }
 
   /**
@@ -98,12 +104,14 @@ class CacheService {
       this.hits++;
       // Update access order for LRU tracking (refresh recency on read)
       this.accessOrder.set(key, Date.now());
+      recordCacheStatus("HIT");
       if (process.env.NODE_ENV !== "test") {
         logger.debug(`Cache hit: ${key}`);
       }
       return value;
     }
     this.misses++;
+    recordCacheStatus("MISS");
     if (process.env.NODE_ENV !== "test") {
       logger.debug(`Cache miss: ${key}`);
     }
@@ -131,6 +139,7 @@ class CacheService {
   set(key, value, ttlSeconds) {
     // Skip caching if key exceeds maximum length
     if (key.length > KEY_MAX_LENGTH) {
+      recordCacheStatus("BYPASS");
       if (process.env.NODE_ENV !== "test") {
         logger.debug(
           `Cache key too long (${key.length} > ${KEY_MAX_LENGTH}): ${key.substring(0, 50)}...`
@@ -226,11 +235,13 @@ class CacheService {
     if (value === undefined) {
       this.swrMeta.delete(key);
       this.misses++;
+      recordCacheStatus("MISS");
       if (process.env.NODE_ENV !== "test") logger.debug(`Cache miss: ${key}`);
       return { state: "MISS", value: undefined };
     }
 
     this.hits++;
+    recordCacheStatus("HIT");
     if (process.env.NODE_ENV !== "test") logger.debug(`Cache hit: ${key}`);
 
     const meta = this.swrMeta.get(key);
@@ -249,6 +260,7 @@ class CacheService {
     this.cache.del(key);
     this.swrMeta.delete(key);
     this.misses++;
+    recordCacheStatus("MISS");
     return { state: "MISS", value: undefined };
   }
 
@@ -307,6 +319,35 @@ class CacheService {
     this.accessOrder.clear();
     this.swrMeta.clear();
     this.swrInflight.clear();
+    this.negativeHits = 0;
+  }
+
+  /**
+   * Store a negative (not-found) result in the shared cache.
+   *
+   * Thin wrapper around `set` that keeps negative-cache writes explicit at
+   * call sites. The key naming convention (`account:not-found:<address>`) is
+   * owned by the caller (see src/utils/accountLoader.js).
+   *
+   * @param {string} key        - Cache key (e.g. "account:not-found:<address>").
+   * @param {any}    value      - Sentinel value (typically `true`).
+   * @param {number} ttlSeconds - How long to cache the not-found result.
+   * @returns {boolean} `true` if stored successfully.
+   */
+  setNotFound(key, value, ttlSeconds) {
+    return this.set(key, value, ttlSeconds);
+  }
+
+  /**
+   * Retrieve a negative (not-found) cached entry.
+   *
+   * Returns `undefined` on a miss (key never set or TTL expired).
+   *
+   * @param {string} key - Cache key.
+   * @returns {any|undefined}
+   */
+  getNotFound(key) {
+    return this.cache.get(key);
   }
 
   /**
@@ -330,6 +371,8 @@ class CacheService {
       // Number of keys that are currently live (not yet expired or deleted)
       cachedKeys: this.cache.keys().length,
       evictions: this.evictions,
+      // Requests served from the negative (AccountNotFound) cache
+      negativeHits: this.negativeHits,
       // Requests that shared an upstream call via src/utils/singleFlight.js
       coalescedRequests: getCoalescedRequests(),
     };

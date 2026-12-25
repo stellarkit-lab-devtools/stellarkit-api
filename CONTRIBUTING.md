@@ -8,11 +8,13 @@ Thank you for your interest in contributing! StellarKit API participates in the 
 
 - [🌊 Stellar Wave Issues](#stellar-wave-issues)
 - [📖 Documentation](#documentation)
-- [🛠️ Development Setup](#development-setup)
+- [🛠️ Development Setup](#-development-setup)
+- [🔒 Dependency Install Hardening (.npmrc)](#-dependency-install-hardening-npmrc)
 - [📋 How to Contribute](#how-to-contribute)
 - [🚫 What Not to Commit](#-what-not-to-commit)
 - [✅ PR Checklist](#pr-checklist)
 - [🧩 Code Patterns](#-code-patterns)
+- [🛣️ Route Naming Conventions](#️-route-naming-conventions)
 - [🧱 Code Style](#-code-style)
 - [🔍 Linting](#-linting)
 - [💬 Questions?](#-questions)
@@ -54,6 +56,36 @@ npm run dev
 ```
 
 For a detailed overview of the project structure, conventions, and where to add new code, see [docs/project-structure.md](docs/project-structure.md).
+
+---
+
+## 🔒 Dependency Install Hardening (.npmrc)
+
+The repository commits a root `.npmrc` that hardens dependency installs. It is applied automatically by `npm install` / `npm ci` and is intentionally part of the codebase — do not delete or weaken it in a PR.
+
+| Setting | Value | Why it exists |
+|---|---|---|
+| `ignore-scripts=true` | `true` | Dependency install scripts (`preinstall`, `install`, `postinstall`, `prepare`) run with the developer's full privileges. Disabling them by default prevents a compromised or malicious transitive dependency from executing arbitrary code during `npm ci`. An audit of the dependency tree found no install scripts that are required for this project to build or run. |
+| `engine-strict=true` | `true` | Makes npm fail fast when the local Node.js / npm version does not satisfy the `engines` field in `package.json`. This keeps local, CI, and production environments aligned and avoids "works on my machine" failures. |
+| `save-exact=true` | `true` | `npm install <pkg>` writes an exact version (e.g. `"1.2.3"`) instead of a loose range (`^1.2.3`). Exact pins make installs reproducible and prevent an unrelated patch release from silently changing behaviour. |
+
+### Running a required install script manually
+
+Because `ignore-scripts=true` is set, npm will not run dependency lifecycle scripts. If you genuinely need one (for example, a package that must compile a native addon), run it explicitly and locally — never by removing the setting from `.npmrc`:
+
+```bash
+# Re-run a package's install lifecycle scripts (preinstall/install/postinstall)
+npm rebuild <package-name> --ignore-scripts=false
+
+# Or invoke the script directly
+node node_modules/<package-name>/<script-file>.js
+```
+
+If a new dependency requires an install script, call this out in the PR description so the allow-list decision can be reviewed rather than silently bypassed.
+
+### Guard test
+
+A test in the suite reads the committed `.npmrc` and asserts that `ignore-scripts=true`, `engine-strict=true`, and `save-exact=true` are present. If you change `.npmrc`, run `npm test` to confirm the guard still passes.
 
 ---
 
@@ -111,6 +143,30 @@ Most review feedback on new endpoints comes from the same five patterns. The **[
 Read it before you add an endpoint.
 
 ---
+
+## 🛣️ Route Naming Conventions
+
+New routes must follow these rules (enforced by `tests/route-naming-conventions.test.js`):
+
+- **Static segments:** lowercase kebab-case only (`/order-book-depth`, not `/orderBookDepth` or `/order_book_depth`).
+- **No trailing slashes:** register `/resource`, not `/resource/`.
+- **No duplicate registrations:** do not register the same HTTP method and full path twice (including via duplicate `app.use` mounts).
+- **Parameter names:** use names from the documented set below rather than inventing synonyms (`:sellAsset`, `:baseAsset` and `:sourceAsset` all describe similar concepts — keep the name consistent with its route group).
+
+| Scope | Allowed parameter names |
+| ----- | ----------------------- |
+| All routes | `:id`, `:hash`, `:code`, `:issuer`, `:sequence`, `:poolId` |
+| `/dex/*` asset-pair routes | `:assetCode`, `:assetIssuer`, `:sellAsset`, `:buyAsset`, `:baseAsset`, `:counterAsset`, `:destAsset`, `:sourceAsset`, `:offerId`, `:shares` |
+| `/account/*` | `:accountId`, `:assetCode`, `:assetIssuer` |
+| `/claimable-balances/*` | `:accountId`, `:address` |
+| `/utils/*` | `:accountId` |
+| `/stellar-toml/*` | `:domain` |
+| `/webhooks/*` | `:webhookId` |
+
+Existing violations are tracked in an allow-list with comments in
+`tests/route-naming-conventions.test.js`. The test asserts the exact set of
+violations so the list can only shrink — fixing a violation requires removing
+its allow-list entry.
 
 ## 🧱 Code Style
 

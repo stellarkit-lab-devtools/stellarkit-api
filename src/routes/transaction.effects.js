@@ -147,4 +147,5 @@ router.get("/:hash/effects", async (req, res, next) => {
     }
 });
 
+router.normalizeEffect = normalizeEffect;
 module.exports = router;
