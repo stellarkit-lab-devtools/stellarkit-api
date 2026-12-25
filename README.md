@@ -1896,6 +1896,19 @@ async function loadAccount(accountId: string) {
 npm test
 ```
 
+### Find routes without tests
+
+```bash
+npm run routes:untested
+npm run routes:untested -- --json
+npm run routes:untested -- --fail-under 1
+```
+
+Routes are matched against test-file path references after concrete path
+segments are normalised to the registered Express parameter pattern.
+`--fail-under N` exits non-zero if any registered route is referenced by fewer
+than `N` test files.
+
 ### Lint
 
 ```bash
@@ -2565,19 +2578,23 @@ The StellarKit API enforces request limits to protect the service and provide fa
 
 - **Default:** 100 requests per 15 minutes (per IP)
 
-When requests are served, the API includes the following response headers so clients can observe and adapt to limits:
+Every rate-limited response includes draft-7 `RateLimit` and
+`RateLimit-Policy` headers alongside the legacy `X-RateLimit-*` family. For
+example, `RateLimit: limit=100, remaining=99, reset=900` and
+`X-RateLimit-Remaining: 99` report the current quota; reset values are seconds
+until the window resets. The values in both header families agree.
 
-- `RateLimit-Limit`: The maximum number of requests allowed in the current window.
-- `RateLimit-Remaining`: How many requests remain in the current window.
-- `RateLimit-Reset`: UNIX epoch timestamp (seconds) when the current window resets.
-
-If a client exceeds the configured limit the API will return HTTP `429 Too Many Requests`. Example HTTP headers for a 429 response:
+If a client exceeds the configured limit the API returns HTTP `429 Too Many
+Requests` and includes `Retry-After` in seconds:
 
 ```
 HTTP/1.1 429 Too Many Requests
-RateLimit-Limit: 100
-RateLimit-Remaining: 0
-RateLimit-Reset: 1710000000
+RateLimit: limit=100, remaining=0, reset=900
+RateLimit-Policy: 100;w=900
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 900
+Retry-After: 900
 Content-Type: application/json
 ```
 
@@ -2593,22 +2610,13 @@ Example JSON body returned on rate limit exceed:
 }
 ```
 
-Configuration
-
-Rate limiting behavior can be adjusted via environment variables — no code changes are required. The API supports the following variables (defaults shown):
-
-- `RATE_LIMIT_MAX_REQUESTS` — Maximum requests per window (default: `100`)
-- `RATE_LIMIT_WINDOW_MINUTES` — Window size in minutes (default: `15`)
-
-After changing environment variables, restart the service for the new values to take effect.
-
 Client recommendations
 
-- Watch `RateLimit-Remaining` and proactively delay requests when it is low.
-- On `429` responses, use the `RateLimit-Reset` timestamp to wait until the window resets.
+- Watch `RateLimit`'s `remaining` value or `X-RateLimit-Remaining` and proactively delay requests when it is low.
+- On `429` responses, use `Retry-After` or either reset value (seconds) to wait before retrying.
 - Implement retries with exponential backoff and jitter instead of tight loops.
 
-Note: This README section documents runtime behavior only — there are intentionally no code changes in this PR.
+See the [Rate Limiting Guide](docs/rate-limiting.md) for rate-limit configuration and endpoint-specific limits.
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
 };

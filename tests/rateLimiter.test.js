@@ -80,6 +80,16 @@ describe("Endpoint rate limiting", () => {
     );
 
     expect(firstResponse.statusCode).toBe(200);
+    expect(firstResponse.headers["ratelimit"]).toMatch(
+      /^limit=10, remaining=9, reset=\d+$/,
+    );
+    expect(firstResponse.headers["ratelimit-policy"]).toBe("10;w=900");
+    const firstRateLimit = Object.fromEntries(
+      firstResponse.headers["ratelimit"].split(", ").map((entry) => entry.split("=")),
+    );
+    expect(firstResponse.headers["x-ratelimit-limit"]).toBe(firstRateLimit.limit);
+    expect(firstResponse.headers["x-ratelimit-remaining"]).toBe(firstRateLimit.remaining);
+    expect(firstResponse.headers["x-ratelimit-reset"]).toBe(firstRateLimit.reset);
     expect(query.limit).toHaveBeenCalledWith(1);
     expect(query.order).toHaveBeenCalledWith("asc");
     expect(query.cursor).toHaveBeenCalledWith("start-token");
@@ -117,7 +127,16 @@ describe("Endpoint rate limiting", () => {
     expect(limitedResponse.headers["retry-after"]).toBe("900");
     expect(limitedResponse.headers["x-ratelimit-limit"]).toBe("10");
     expect(limitedResponse.headers["x-ratelimit-remaining"]).toBe("0");
-    expect(limitedResponse.headers["x-ratelimit-reset"]).toBeDefined();
+    expect(limitedResponse.headers["ratelimit-policy"]).toBe("10;w=900");
+    const limitedRateLimit = Object.fromEntries(
+      limitedResponse.headers["ratelimit"].split(", ").map((entry) => entry.split("=")),
+    );
+    expect(limitedRateLimit.limit).toBe("10");
+    expect(limitedRateLimit.remaining).toBe("0");
+    expect(limitedResponse.headers["x-ratelimit-limit"]).toBe(limitedRateLimit.limit);
+    expect(limitedResponse.headers["x-ratelimit-remaining"]).toBe(limitedRateLimit.remaining);
+    expect(limitedResponse.headers["x-ratelimit-reset"]).toBe(limitedRateLimit.reset);
+    expect(limitedResponse.headers["retry-after"]).toBe(limitedRateLimit.reset);
   }, 30000);
 
   it("keeps non-expensive endpoints on the existing global limit", async () => {

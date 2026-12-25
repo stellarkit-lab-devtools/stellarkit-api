@@ -24,6 +24,7 @@ require("dotenv").config();
 const express = require("express");
 const { installProcessHandlers } = require("./services/processHandlers");
 installProcessHandlers({ exit: process.exit });
+const cluster = require("cluster");
 // Live log-level debug window (SIGUSR2 on POSIX platforms)
 require("./services/debugWindow");
 const helmet = require("helmet");
@@ -53,7 +54,11 @@ const bodySizeLimit = require("./middleware/bodySizeLimit");
 const bodyDepthLimit = require("./middleware/bodyDepthLimit");
 const errorHandler = require("./middleware/errorHandler");
 const requestIdMiddleware = require("./middleware/requestId");
-const { requestContextMiddleware } = require("./utils/requestContext");
+const {
+  requestContextMiddleware,
+  warnIfDebugParamEnabledInProduction,
+} = require("./utils/requestContext");
+warnIfDebugParamEnabledInProduction(logger);
 const requestLogger = require("./middleware/requestLogger");
 const metricsCollector = require("./middleware/metricsCollector");
 const apiKeyMiddleware = require("./middleware/apiKeyAuth");
@@ -970,6 +975,9 @@ function startServer({
   logger = console,
   setupWebSocketHook = setupWebSocket,
 } = {}) {
+  if (cluster.isWorker) {
+    logger.log(`[workerId=${cluster.worker.id}] Worker starting`);
+  }
   const httpServer = appInstance.listen(port, () => {
     const pkg = require("../package.json");
     const rawCommit = process.env.GIT_SHA || null;
@@ -997,7 +1005,8 @@ function startServer({
 }
 
 if (require.main === module) {
-  startServer();
+  const { startCluster } = require("./services/clusterManager");
+  if (!startCluster()) startServer();
 }
 
 module.exports = app;
