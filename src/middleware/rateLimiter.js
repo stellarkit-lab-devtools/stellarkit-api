@@ -1,5 +1,6 @@
 const rateLimit = require("express-rate-limit");
 const crypto = require("crypto");
+const { clientKey } = require("../utils/clientKey");
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const GLOBAL_RATE_LIMIT_MAX = 100;
@@ -132,13 +133,14 @@ function hashApiKey(key) {
 const globalRateLimiter = createLimiter({
   max: GLOBAL_MAX,
   message: "Too many requests, please try again after 15 minutes.",
+  keyGenerator: (req) => clientKey(req.ip),
 });
 
 const accountRateLimiter = createLimiter({
   max: ACCOUNT_MAX,
   message: "Too many account requests, please try again after 15 minutes.",
   keyGenerator: (req) =>
-    String(req.headers["x-account-id"] || req.ip),
+    String(req.headers["x-account-id"] || clientKey(req.ip)),
 });
 
 const apiKeyRateLimiter = createLimiter({
@@ -146,7 +148,7 @@ const apiKeyRateLimiter = createLimiter({
   message: "Too many requests for this API key, please try again later.",
   keyGenerator: (req) => {
     const key = req.headers["x-api-key"];
-    return key ? `apikey:${hashApiKey(String(key).trim())}` : req.ip;
+    return key ? `apikey:${hashApiKey(String(key).trim())}` : clientKey(req.ip);
   },
 });
 

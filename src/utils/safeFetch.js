@@ -265,7 +265,7 @@ async function safeFetchUrl(
       durationMs: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
     });
 
-    if (response.status >= 300 && response.status < 400 && response.headers.location) {
+    if (response.status >= 300 && response.status < 400 && response.status !== 304 && response.headers.location) {
       if (hop === maxRedirects) fail();
       let next;
       try {
@@ -280,6 +280,13 @@ async function safeFetchUrl(
       port = next.port ? Number(next.port) : 443;
       if (!Number.isInteger(port) || port <= 0 || port > 65535) fail();
       continue;
+    }
+
+    // 304 Not Modified is a successful conditional revalidation, not a failure.
+    if (response.status === 304) {
+      return withMeta
+        ? { status: 304, body: "", etag: null, lastModified: null }
+        : "";
     }
 
     if (response.status < 200 || response.status >= 300) fail();

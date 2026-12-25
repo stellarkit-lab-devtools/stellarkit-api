@@ -1882,6 +1882,213 @@ router.get("/:id/offers", async (req, res, next) => {
   }
 });
 
+// Order-book cache: keyed by "<selling>/<buying>" asset pair.
+// Shared across all concurrent offer-position requests within the same 10-second window.
+const OFFER_POSITION_OB_TTL_MS = 10_000;
+const offerPositionObCache = new Map(); // key → { asks: [], fetchedAt: number }
+
+async function fetchOrderBookCached(selling, buying, concurrencyMap) {
+  const key =
+    (selling.isNative() ? "XLM:native" : `${selling.getCode()}:${selling.getIssuer()}`) +
+    "/" +
+    (buying.isNative() ? "XLM:native" : `${buying.getCode()}:${buying.getIssuer()}`);
+
+  const now = Date.now();
+  const cached = offerPositionObCache.get(key);
+  if (cached && now - cached.fetchedAt < OFFER_POSITION_OB_TTL_MS) {
+    return cached.asks;
+  }
+
+  // Single-flight per pair so concurrent requests share one upstream call.
+  if (concurrencyMap.has(key)) {
+    return concurrencyMap.get(key);
+  }
+
+  const promise = server.orderbook(selling, buying).limit(200).call().then((ob) => {
+    // Our account's offers SELL the selling asset, so they compete with the
+    // ASKS side of this book: every ask is an offer selling `selling` for
+    // `buying`. Horizon returns asks sorted best (lowest price) first.
+    const asks = (ob.asks || []).map((a) => ({
+      price: parseFloat(a.price),
+      amount: parseFloat(a.amount),
+    }));
+    offerPositionObCache.set(key, { asks, fetchedAt: Date.now() });
+    concurrencyMap.delete(key);
+    return asks;
+  }).catch((err) => {
+    concurrencyMap.delete(key);
+    throw err;
+  });
+
+  concurrencyMap.set(key, promise);
+  return promise;
+}
+
+/**
+ * GET /account/:id/offer-position
+ *
+ * For each open offer on the account, returns its position in the order book
+ * for that trading pair — rank, volume ahead of it at strictly better prices,
+ * and how far its price sits from the best available price.
+ *
+ * Acceptance Criteria:
+ *   Returns { offerId, selling, buying, price, amount, rank, volumeAhead,
+ *             priceVsBestPercent, isBestPrice } for every open offer.
+ *   Offers are ranked lowest-price-first within the same selling/buying pair;
+ *   ties share the same rank. volumeAhead is total amount at strictly better
+ *   prices. Order books are fetched once per distinct pair, cached 10 s, with
+ *   bounded concurrency. A pair with no order book returns null fields plus a
+ *   reason. ?limit= defaults to 20 and is capped at 50. Unknown accounts
+ *   return 404; no offers returns an empty list. Amounts and prices are
+ *   seven-decimal strings.
+ *
+ * @example
+ *   GET /account/GABC.../offer-position
+ *   GET /account/GABC.../offer-position?limit=50
+ */
+router.get("/:id/offer-position", async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    validateAccountId(id);
+
+    // Validate and clamp limit
+    const rawLimit = req.query.limit === undefined ? 20 : parseInt(req.query.limit, 10);
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+      const err = new Error("Query parameter 'limit' must be an integer between 1 and 50.");
+      err.isValidation = true;
+      err.field = "limit";
+      err.receivedValue = String(req.query.limit);
+      err.expectedFormat = "1–50";
+      throw err;
+    }
+
+    // Verify account exists (throws AccountNotFound → 404 if not).
+    await withHorizonTiming(req, () => server.loadAccount(id));
+
+    // Fetch the account's open offers (up to `limit`).
+    const offerResponse = await server
+      .offers()
+      .forAccount(id)
+      .limit(rawLimit)
+      .order("asc")
+      .call();
+    const offerRecords = offerResponse.records || [];
+
+    if (offerRecords.length === 0) {
+      return success(res, { items: [], total: 0 });
+    }
+
+    // Bounded concurrency map: prevents N simultaneous identical order-book
+    // fetches for the same pair when this endpoint is hit concurrently.
+    const concurrencyMap = new Map();
+
+    // Collect distinct pairs and fetch their order books (single call per pair).
+    const pairKeys = new Set();
+    for (const offer of offerRecords) {
+      const sellingCode = offer.selling_asset_type === "native" ? "XLM" : offer.selling_asset_code;
+      const sellingIssuer = offer.selling_asset_type === "native" ? null : offer.selling_asset_issuer;
+      const buyingCode = offer.buying_asset_type === "native" ? "XLM" : offer.buying_asset_code;
+      const buyingIssuer = offer.buying_asset_type === "native" ? null : offer.buying_asset_issuer;
+      pairKeys.add(`${sellingCode}:${sellingIssuer || "native"}/${buyingCode}:${buyingIssuer || "native"}`);
+    }
+
+    // Fire all order-book fetches in parallel (deduplicated by fetchOrderBookCached).
+    const pairResults = new Map();
+    await Promise.all(
+      [...pairKeys].map(async (pairKey) => {
+        const [sellingPart, buyingPart] = pairKey.split("/");
+        const [sCode, sIssuer] = sellingPart.split(":");
+        const [bCode, bIssuer] = buyingPart.split(":");
+
+        const selling = sCode === "XLM" && sIssuer === "native"
+          ? Asset.native()
+          : new Asset(sCode, sIssuer);
+        const buying = bCode === "XLM" && bIssuer === "native"
+          ? Asset.native()
+          : new Asset(bCode, bIssuer);
+
+        try {
+          const asks = await fetchOrderBookCached(selling, buying, concurrencyMap);
+          pairResults.set(pairKey, { asks, error: null });
+        } catch (_) {
+          pairResults.set(pairKey, { asks: [], error: "order_book_unavailable" });
+        }
+      })
+    );
+
+    // Build the position result for each offer.
+    const items = offerRecords.map((offer) => {
+      const sellingCode = offer.selling_asset_type === "native" ? "XLM" : offer.selling_asset_code;
+      const sellingIssuer = offer.selling_asset_type === "native" ? null : offer.selling_asset_issuer;
+      const buyingCode = offer.buying_asset_type === "native" ? "XLM" : offer.buying_asset_code;
+      const buyingIssuer = offer.buying_asset_type === "native" ? null : offer.buying_asset_issuer;
+      const pairKey = `${sellingCode}:${sellingIssuer || "native"}/${buyingCode}:${buyingIssuer || "native"}`;
+
+      // Derive offer price (units of buying per unit of selling).
+      let offerPrice;
+      if (offer.price_r && Number(offer.price_r.d) !== 0) {
+        offerPrice = Number(offer.price_r.n) / Number(offer.price_r.d);
+      } else {
+        offerPrice = parseFloat(offer.price || "0");
+      }
+
+      const offerAmount = parseFloat(offer.amount || "0");
+
+      const base = {
+        offerId: offer.id,
+        selling: normalizeAsset(sellingCode, sellingIssuer, offer.selling_asset_type),
+        buying: normalizeAsset(buyingCode, buyingIssuer, offer.buying_asset_type),
+        price: offerPrice.toFixed(7),
+        amount: offerAmount.toFixed(7),
+      };
+
+      const { asks, error } = pairResults.get(pairKey) || { asks: [], error: "order_book_unavailable" };
+
+      if (error || asks.length === 0) {
+        return {
+          ...base,
+          rank: null,
+          volumeAhead: null,
+          priceVsBestPercent: null,
+          isBestPrice: null,
+          reason: error || "empty_order_book",
+        };
+      }
+
+      // Our offer sells `selling` for `buying`, so it competes with the asks
+      // side of the order book. Lower ask prices rank first (they fill first);
+      // offers at an identical price share a rank.
+      const bestPrice = Math.min(...asks.map((a) => a.price));
+
+      // Strictly better = strictly lower price.
+      const betterAsks = asks.filter((a) => a.price < offerPrice - 1e-10);
+      const distinctBetterPrices = new Set(betterAsks.map((a) => a.price.toFixed(7)));
+      const rank = distinctBetterPrices.size + 1;
+
+      // volumeAhead: total amount offered at strictly better (lower) prices.
+      const volumeAhead = betterAsks.reduce((sum, a) => sum + a.amount, 0);
+
+      // priceVsBestPercent: how much worse the offer's price is versus the
+      // best (lowest) ask — positive means further from best.
+      const priceVsBestPercent = bestPrice > 0
+        ? ((offerPrice - bestPrice) / bestPrice) * 100
+        : 0;
+
+      return {
+        ...base,
+        rank,
+        volumeAhead: volumeAhead.toFixed(7),
+        priceVsBestPercent: priceVsBestPercent.toFixed(4),
+        isBestPrice: rank === 1,
+      };
+    });
+
+    return success(res, { items, total: items.length });
+  } catch (err) {
+    handleAccountNotFound(err, next, req.params.id);
+  }
+});
+
 
 const SIGNER_CHANGE_EFFECT_TYPES = new Set([
   "signer_created",
