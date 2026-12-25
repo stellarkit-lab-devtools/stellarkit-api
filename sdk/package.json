@@ -24,6 +24,13 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.cjs.json && tsc -p tsconfig.esm.json",
-    "verify:exports": "node scripts/verify-exports.cjs"
+    "verify:exports": "node scripts/verify-exports.cjs",
+    "docs:sdk": "typedoc --options typedoc.json",
+    "docs:sdk:check": "node scripts/check-sdk-docs.cjs"
+  },
+  "devDependencies": {
+    "typedoc": "^0.28.0",
+    "typedoc-plugin-markdown": "^4.6.0",
+    "typescript": "^6.0.3"
   }
 }

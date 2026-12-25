@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>StellarKit browser demo</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1b1f24; }
+      form { display: flex; gap: .5rem; margin-bottom: 1.5rem; }
+      input { flex: 1; padding: .5rem; font-family: ui-monospace, monospace; }
+      button { padding: .5rem 1rem; }
+      table { width: 100%; border-collapse: collapse; margin-bottom: 1.5rem; }
+      th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid #ddd; font-size: .9rem; }
+      td.num { font-variant-numeric: tabular-nums; }
+      .muted { color: #666; }
+      .error { color: #b42318; }
+      #status { font-size: .85rem; }
+    </style>
+  </head>
+  <body>
+    <h1>StellarKit browser demo</h1>
+    <p class="muted">Requests go to <code>/api/*</code>, then through a local proxy that adds the API key on the server side.</p>
+    <form id="account-form">
+      <input id="account" placeholder="G... account ID" required pattern="G[A-Z2-7]{55}" />
+      <button type="submit">Load</button>
+    </form>
+    <p id="error" class="error"></p>
+
+    <h2>Balances</h2>
+    <table><thead><tr><th>Asset</th><th>Balance</th></tr></thead><tbody id="balances"></tbody></table>
+
+    <h2>Recent payments</h2>
+    <table><thead><tr><th>Time</th><th>Type</th><th>Amount</th><th>From</th><th>To</th></tr></thead><tbody id="payments"></tbody></table>
+
+    <h2>Live payment feed <span id="status" class="muted"></span></h2>
+    <table><thead><tr><th>Time</th><th>Type</th><th>Amount</th><th>From</th><th>To</th></tr></thead><tbody id="live"></tbody></table>
+
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>
