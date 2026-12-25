@@ -1,11 +1,15 @@
 const express = require("express");
 const router = express.Router();
 const { server, horizonUrl, NETWORK } = require("../config/stellar");
-const { success } = require("../utils/response");
+const { success, toISOTimestamp } = require("../utils/response");
 const cacheService = require("../services/cache");
 const cacheTTL = require("../config/cacheConfig");
 const { fetchNetworkStatus } = require("../utils/mapNetworkStatus");
 const { cacheKey: buildCacheKey, isFresh } = require("../utils/cacheKey");
+const { singleFlight } = require("../utils/singleFlight");
+
+// Closed ledgers are immutable, so they can be cached for an hour.
+const LEDGER_CACHE_TTL = 60 * 60;
 
 /**
  * GET /network-status
@@ -28,6 +32,7 @@ router.get("/", async (req, res, next) => {
     // collapses onto the single "network-status" entry.
     const cacheKey = buildCacheKey(req, { namespace: "network-status", allowedParams: [] });
     const fresh = isFresh(req);
+    const refresh = () => fetchNetworkStatus(server, { network: NETWORK, horizonUrl });
 
     // Check cache first (unless fresh=true). A fresh request still repopulates
     // the normal key below.
@@ -46,7 +51,7 @@ router.get("/", async (req, res, next) => {
     // Coalesce concurrent cache misses (and ?fresh=true requests) for the
     // same key into a single Horizon call.
     const data = await singleFlight(cacheKey, async () => {
-      const fetched = await fetchNetworkStatus(server, { network: NETWORK, horizonUrl });
+      const fetched = await refresh();
       cacheService.set(cacheKey, fetched, cacheTTL.networkStatus);
       return fetched;
     });

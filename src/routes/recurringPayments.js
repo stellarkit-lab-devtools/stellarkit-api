@@ -16,8 +16,11 @@
  */
 
 const express = require("express");
-const { server } = require("../config/stellar");
+const { server, NETWORK } = require("../config/stellar");
 const { success } = require("../utils/response");
+const { requireAccount } = require("../utils/accountLoader");
+const { makeAccountNotFoundError } = require("../utils/errors");
+const { isFresh } = require("../utils/cacheKey");
 const { validateAccountId } = require("../utils/validators");
 
 const router = express.Router();
@@ -54,13 +57,14 @@ function determineCadence(medianIntervalDays) {
   return "custom";
 }
 
-async function fetchPayments(accountId, direction, startTime, limit) {
+async function fetchPayments(accountId, direction, startTime, limit, fresh) {
   const payments = server.payments()
     .forAccount(accountId)
     .order("desc")
     .limit(limit);
   
   const response = await payments.call();
+  await requireAccount(accountId, { records: response.records, fresh });
   return response.records.filter(p => {
     const isPayment = p.type === "payment" || p.type === "create_account";
     if (!isPayment) return false;
@@ -139,7 +143,7 @@ router.get("/:id/recurring-payments", async (req, res, next) => {
     validateAccountId(id);
     
     const startTime = Date.now() - (days * 24 * 60 * 60 * 1000);
-    const payments = await fetchPayments(id, direction, startTime, MAX_PAYMENTS);
+    const payments = await fetchPayments(id, direction, startTime, MAX_PAYMENTS, isFresh(req));
     
     const groups = groupPayments(payments, direction);
     const recurring = groups.map(g => analyzeGroup(g, minOccurrences)).filter(Boolean);
@@ -153,6 +157,9 @@ router.get("/:id/recurring-payments", async (req, res, next) => {
       meta: { scannedDays: days, direction, minOccurrences, scannedPayments: payments.length, partial, note: "Path payments are excluded" }
     });
   } catch (err) {
+    if (err && err.response && err.response.status === 404) {
+      return next(makeAccountNotFoundError(req.params.id, NETWORK));
+    }
     next(err);
   }
 });

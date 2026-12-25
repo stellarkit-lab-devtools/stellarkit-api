@@ -31,7 +31,7 @@ function getNestedValue(obj, path) {
  */
 function setNestedValue(obj, path, value) {
   const parts = path.split(".");
-  const lastPart = parts.pop();
+  const lastPart = /** @type {string} */ (parts.pop());
   
   let current = obj;
   for (const part of parts) {

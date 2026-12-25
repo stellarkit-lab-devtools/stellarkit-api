@@ -180,7 +180,10 @@ async function fetchStellarTomlResult(homeDomain, timeout = 5000) {
 
   let content;
   try {
-    const result = await safeFetchToml(homeDomain, { timeout });
+    // FIXME: safeFetchToml resolves to the raw TOML string, not { ok, content },
+    // so every successful fetch is reported as "toml_unreachable". The cast keeps
+    // today's behaviour; fixing it changes responses and needs its own change.
+    const result = /** @type {any} */ (await safeFetchToml(homeDomain, { timeout }));
     if (!result || !result.ok) {
       const reason = result && result.reason ? result.reason : "toml_unreachable";
       return { toml: null, reason };

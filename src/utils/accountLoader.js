@@ -15,12 +15,13 @@
  */
 
 const cacheService = require("../services/cache");
+const { server: horizonServer, NETWORK } = require("../config/stellar");
 const { makeAccountNotFoundError } = require("./errors");
 
 const DEFAULT_NOT_FOUND_TTL_MS = 10_000;
 
 function getNotFoundTtlSeconds() {
-  const parsed = parseInt(process.env.CACHE_TTL_NOT_FOUND_MS, 10);
+  const parsed = parseInt(/** @type {string} */ (process.env.CACHE_TTL_NOT_FOUND_MS), 10);
   const ms =
     Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_NOT_FOUND_TTL_MS;
   return ms / 1000;
@@ -33,7 +34,7 @@ function notFoundCacheKey(address) {
 /**
  * Load a Stellar account with negative-result caching.
  *
- * @param {object} server  - Horizon server (from @stellar/stellar-sdk).
+ * @param {any} server  - Horizon server (from @stellar/stellar-sdk).
  * @param {string} address - Stellar account public key.
  * @param {object} [opts]
  * @param {boolean} [opts.fresh=false]      - Bypass the negative cache.
@@ -83,4 +84,27 @@ function invalidateNotFoundCache(address) {
   cacheService.delete(notFoundCacheKey(address));
 }
 
-module.exports = { loadAccountWithCache, invalidateNotFoundCache, notFoundCacheKey };
+/**
+ * Ensure an account exists, so a missing one is always a 404 AccountNotFound
+ * rather than an empty list.
+ *
+ * Pass whatever the route has already fetched and no extra upstream call is
+ * made when that data proves the account exists. Horizon is only asked when
+ * `records` is empty or nothing was passed. An account that was merged away but
+ * still has history therefore keeps its history readable.
+ *
+ * @param {string} id - A validated account address.
+ * @param {object} [known]
+ * @param {any} [known.account]   - Account the route already loaded.
+ * @param {any[]} [known.records] - Records Horizon returned for this account.
+ * @param {boolean} [known.fresh=false] - Bypass the not-found cache.
+ * @returns {Promise<any>} The account, or undefined when `records` proved it exists.
+ * @throws {import("./errors").ApiError} AccountNotFound when the account does not exist.
+ */
+async function requireAccount(id, { account, records, fresh = false } = {}) {
+  if (account) return account;
+  if (records && records.length > 0) return undefined;
+  return loadAccountWithCache(horizonServer, id, { fresh, network: NETWORK });
+}
+
+module.exports = { requireAccount, loadAccountWithCache, invalidateNotFoundCache, notFoundCacheKey };

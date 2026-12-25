@@ -36,6 +36,9 @@ class SafeFetchError extends Error {
   }
 }
 
+/**
+ * @returns {never}
+ */
 function fail() {
   throw new SafeFetchError();
 }

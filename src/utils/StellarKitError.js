@@ -63,10 +63,11 @@ class StellarKitError extends Error {
     if (this.retryAfter !== undefined) obj.retryAfter = this.retryAfter;
     if (includeStack && this.stack !== undefined) obj.stack = this.stack;
     if (includeCause && this.cause !== undefined) {
+      const cause = /** @type {any} */ (this.cause);
       obj.cause =
-        this.cause && typeof this.cause.toJSON === "function"
-          ? this.cause.toJSON(options)
-          : this.cause;
+        cause && typeof cause.toJSON === "function"
+          ? cause.toJSON(options)
+          : cause;
     }
     return obj;
   }
@@ -91,5 +92,3 @@ StellarKitError.ERROR_BRAND = ERROR_BRAND;
 StellarKitError.isStellarKitError = isStellarKitError;
 
 module.exports = StellarKitError;
-module.exports.isStellarKitError = isStellarKitError;
-module.exports.ERROR_BRAND = ERROR_BRAND;

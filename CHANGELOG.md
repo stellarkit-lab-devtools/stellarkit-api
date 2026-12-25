@@ -8,13 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking response changes
+- **Potentially breaking:** a valid address with no account now returns `404 AccountNotFound` on every `/account/:id/*` route, and a malformed address returns `400`. Some routes used to return `200` with empty data. Clients that treat an empty list as "no such account" must handle the 404. Changed routes: `payments`, `trades`, `offers` (including `?offerId=`), `history`, `effects`, `claimable-balances`, `claimable-balance-eligibility`, `analytics`, `age`, `inactivity`, `volume`, `net-flow`, `offer-history`, `transaction-stats`, `operation-breakdown`, `timeline`, `transactions`, `recurring-payments`, `counterparties`, and the deprecated `sponsorship` (404 or 400 before its 410).
 - List payloads moved into named arrays (`data.items` for transactions and asset search; `data.operations` for transaction operations). Introduced by [#368](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/368) and [#822](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/822). See [consumer migrations](docs/migrations.md#list-envelopes-and-transaction-operations).
 - Pagination fields moved from `data.total/limit/cursor` into `meta.count/limit/nextCursor` in [#869](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/869); asset holders use `meta.total` after [#870](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/870). See [endpoint-specific fixes](docs/migrations.md#pagination-metadata-moved-then-the-asset-holder-count-was-renamed).
 - Singular account sponsorship now returns HTTP 410; use the plural endpoint and its consolidated response fields ([#870](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/870)). See [sponsorship migration](docs/migrations.md#sponsorship-endpoint-consolidation).
 - Amount-like numeric fields became seven-decimal strings ([#600](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/600)); account trades replaced raw fraction/direction fields with `price` and `tradeType` ([#743](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/743)). See [amount and trade migrations](docs/migrations.md#decimal-amount-types-and-trade-fields).
 - Generic untyped errors changed from `ServerError` to `InternalError` ([#759](https://github.com/stellarkit-lab-devtools/stellarkit-api/pull/759)). See [error migration](docs/migrations.md#generic-error-identifier).
 
+### Fixed
+- The server could not start: duplicate declarations in the account and network routes, a require of a missing module, and undefined references in `/network-status`.
+
 ### Added
+- `GET /network/ledgers/:sequence/transactions` lists the transactions in a closed ledger, cached for one hour.
+- `ALLOWED_ACCOUNTS` and `ALLOWED_ACCOUNTS_FILE` restrict which accounts `/account/:id/*` serves. See [Account allowlist](docs/environment-configuration.md#account-allowlist).
+- `npm run typecheck` type-checks `src/utils` through JSDoc.
 - Ordered Horizon failover via `HORIZON_URLS`, sticky recovery via `HORIZON_FAILOVER_STICKY_MS`, and credential-free active-host health reporting.
 - Route scaffold command `npm run new:route` with cached/paginated templates, dry-run output, collision protection, and generator tests.
 - [Response migration notes](docs/migrations.md), [API versioning policy](docs/api-versioning.md), and a [manual release checklist](docs/release-process.md).

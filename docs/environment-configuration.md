@@ -344,6 +344,41 @@ See [Error Codes](./error-codes.md) for the `InvalidAccountId` response shape.
 
 ---
 
+## Account allowlist
+
+**Optional** | **Default:** unset (every account is served)
+
+Restricts which accounts the `/account/:id` and `/account/:id/*` routes will serve. Set **one** of:
+
+| Variable | Format |
+|---|---|
+| `ALLOWED_ACCOUNTS` | Comma-separated `G...` addresses |
+| `ALLOWED_ACCOUNTS_FILE` | Path to a file with one `G...` address per line (blank lines are ignored) |
+
+```bash
+ALLOWED_ACCOUNTS_FILE=/etc/stellarkit/accounts.txt
+```
+
+- Up to 10,000 entries. Use the file for long lists, because operating systems limit the size of environment variables.
+- The list is read once at startup. Restart the server to apply changes.
+- Any other valid address gets `403 AccountNotAllowed`, with no upstream call. Malformed addresses still get `400 InvalidAccountId`.
+- The server refuses to start when an entry is invalid, the list is empty, the file cannot be read, or both variables are set.
+
+### Out of scope
+
+The allowlist covers only the account in the `/account/:id` path. These routes accept addresses in other ways and are **not** restricted. If you need a strict boundary, turn them off with `DISABLED_ROUTES` or block them at your proxy.
+
+| Where the address is | Routes |
+|---|---|
+| Request body | `POST /account/freeze-status`, all `POST /accounts/*` batch routes, `POST /utils/muxed-address`, `POST /utils/simulate-payment`, `POST /utils/decode-xdr`, `POST /utils/decode-transaction`, `POST /tx/decode`, webhook registration under `/webhooks` |
+| Query parameters | `GET /utils/validate-account?id=`, `GET /events`, asset issuers in filters such as `assetIssuer` |
+| Other paths | `GET /transactions/:id`, `GET /transactions/:id/operations`, `GET /stream/transactions/:id`, `GET /stream/payments/:id`, `GET /claimable-balances/by-sponsor/:address`, `GET /claimable-balances/:id/evaluate/:accountId`, `GET /utils/friendbot/:accountId`, and issuers in `/asset/*` and `/dex/*` |
+| WebSocket messages | Subscriptions that name an account |
+
+Allowed accounts' responses can also mention other accounts, for example payment counterparties.
+
+---
+
 ## Network Passphrases
 
 Network passphrases are used internally by the Stellar SDK for transaction signing. You typically don't need to configure these directly, but it's good to understand them:

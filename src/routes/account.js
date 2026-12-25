@@ -16,6 +16,7 @@ const {
   validateAccountId,
   validateAssetCode,
   validateLimit,
+  validateOrder,
   validateISODate,
 } = require("../utils/validators");
 const { validateEffectType } = require("../utils/effectTypes");
@@ -55,6 +56,7 @@ const { formatLedgerSequence } = require("../utils/formatLedgerSequence");
 
 const axios = require("axios");
 const { Asset, StrKey } = require("@stellar/stellar-sdk");
+const { requireAccount } = require("../utils/accountLoader");
 const { normalizeAsset, normalizeAssetFromString } = require("../utils/asset");
 const { isNativeAsset, isNonNativeAsset } = require("../utils/assetHelpers");
 const {
@@ -1284,6 +1286,7 @@ router.get("/:id/payments", async (req, res, next) => {
 
     const response = await query.call();
     const rawRecords = response.records || [];
+    await requireAccount(id, { records: rawRecords, fresh: isFresh(req) });
 
     // ── Normalise each record ─────────────────────────────────────────────
     const PAYMENT_TYPES = new Set([
@@ -1603,6 +1606,7 @@ router.get("/:id/trades", async (req, res, next) => {
 
     const tradeResponse = await query.call();
     const records = tradeResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const trades = records
       .filter((trade) => {
@@ -1824,6 +1828,11 @@ router.get("/:id/offers", async (req, res, next) => {
     if (offerId) {
       try {
         const offer = await server.offers().offer(offerId).call();
+        // An offer sold by this account already proves the account exists.
+        await requireAccount(id, {
+          records: offer.seller === id ? [offer] : [],
+          fresh: isFresh(req),
+        });
         return success(res, mapOffer(offer, { expandAssets }));
       } catch (err) {
         if (err.response && err.response.status === 404) {
@@ -1846,6 +1855,7 @@ router.get("/:id/offers", async (req, res, next) => {
 
     const offerResponse = await query.call();
     const records = offerResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
     const offers = records.map((offer) => mapOffer(offer, { expandAssets }));
 
     const nextCursor =
@@ -2006,6 +2016,11 @@ router.get("/:id/history", async (req, res, next) => {
       operationQuery.call(),
       effectQuery.call(),
     ]);
+
+    await requireAccount(id, {
+      records: [...(operationsResponse.records || []), ...(effectsResponse.records || [])],
+      fresh: isFresh(req),
+    });
 
     const operationItems = (operationsResponse.records || []).map((op) => ({
       id: op.id || `${op.paging_token || op.transaction_hash || "op"}`,
@@ -2476,6 +2491,7 @@ router.get("/:id/effects", async (req, res, next) => {
 
     const response = await withHorizonTiming(req, () => query.call());
     const records = response.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const items = records.map(normalizeEffect);
 
@@ -2707,6 +2723,9 @@ router.get("/:id/claimable-balances", async (req, res, next) => {
 
     const response = await query.call();
     const records = response.records || [];
+    // Balances can name a claimant that was never created, so records alone do
+    // not prove that this account exists.
+    await requireAccount(id, { fresh: isFresh(req) });
 
     // Normalize each balance using the standard shape
     const balances = records.map(normalizeClaimableBalance);
@@ -2749,8 +2768,9 @@ router.get("/:id/analytics", async (req, res, next) => {
         .order("asc")
         .call();
       transactions = response.records || [];
+      await requireAccount(id, { records: transactions, fresh: isFresh(req) });
     } catch (fetchErr) {
-      if (fetchErr && fetchErr.response && fetchErr.response.status === 404) {
+      if (fetchErr && (fetchErr.isAccountNotFound || fetchErr.response?.status === 404)) {
         throw fetchErr;
       }
       transactions = [];
@@ -3893,8 +3913,14 @@ router.get("/:id/reserve-breakdown", async (req, res, next) => {
  * This endpoint has been consolidated into GET /account/:id/sponsorships.
  * Please use that endpoint instead.
  */
-router.get("/:id/sponsorship", (req, res) => {
-  res.status(410).json({
+router.get("/:id/sponsorship", async (req, res, next) => {
+  try {
+    validateAccountId(req.params.id);
+    await requireAccount(req.params.id, { fresh: isFresh(req) });
+  } catch (err) {
+    return handleAccountNotFound(err, next, req.params.id);
+  }
+  return res.status(410).json({
     success: false,
     error: {
       type: "Gone",
@@ -4118,7 +4144,13 @@ router.get("/:id/age", async (req, res, next) => {
   try {
     const { id } = req.params;
     validateAccountId(id);
-    const creation = await fetchAccountCreation(id);
+    const creation = await fetchAccountCreation(id).catch(async (err) => {
+      // An empty history also surfaces as a 404: tell a missing account apart.
+      if (err && err.status === 404 && !err.isAccountNotFound) {
+        await requireAccount(id, { fresh: isFresh(req) });
+      }
+      throw err;
+    });
     return success(
       res,
       buildAccountAgeResponse({
@@ -4479,6 +4511,7 @@ router.get("/:id/inactivity", async (req, res, next) => {
       .call();
 
     if (!txResponse.records || txResponse.records.length === 0) {
+      await requireAccount(id, { fresh: isFresh(req) });
       return success(res, { status: "no_transactions" });
     }
 
@@ -4858,6 +4891,7 @@ router.get("/:id/volume", async (req, res, next) => {
 
       const page = await query.call();
       const records = page.records || [];
+      if (!cursor) await requireAccount(id, { records, fresh: isFresh(req) });
 
       if (records.length === 0) break;
 
@@ -4950,6 +4984,7 @@ router.get("/:id/net-flow", async (req, res, next) => {
 
       const page = await withHorizonTiming(req, () => query.call());
       const records = page.records || [];
+      if (!cursor) await requireAccount(id, { records, fresh: isFresh(req) });
 
       for (const op of records) {
         cursor = op.paging_token;
@@ -5502,6 +5537,7 @@ router.get("/:id/offer-history", async (req, res, next) => {
 
     const opResponse = await query.call();
     const records = opResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const offerOps = records
       .filter((op) =>
@@ -6217,6 +6253,7 @@ router.get("/:id/transaction-stats", async (req, res, next) => {
       .call();
 
     const records = txResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const perAsset = new Map();
 
@@ -6602,7 +6639,7 @@ router.get("/:id/home-domain", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6718,7 +6755,7 @@ router.get("/:id/min-balance", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6745,7 +6782,7 @@ router.get("/:id/flags", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6779,7 +6816,7 @@ router.get("/:id/signers", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6804,6 +6841,7 @@ router.get("/:id/operation-breakdown", async (req, res, next) => {
       .call();
 
     const records = opResponse.records;
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
     const total = records.length;
 
     if (total === 0) {
@@ -6835,7 +6873,7 @@ router.get("/:id/operation-breakdown", async (req, res, next) => {
       leastUsedOperation: breakdown[breakdown.length - 1].type,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6852,6 +6890,7 @@ router.get("/:id/timeline", async (req, res, next) => {
 
     const opResponse = await query.call();
     const records = opResponse.records;
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const timeline = records.map((op) => {
       const base = {
@@ -6993,7 +7032,7 @@ router.get("/:id/timeline", async (req, res, next) => {
       },
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -7369,7 +7408,7 @@ router.get("/:id/trustline-health", async (req, res, next) => {
       trustlines: trustlines,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -7600,6 +7639,7 @@ router.get("/:id/transactions", async (req, res, next) => {
 
     const txResponse = await txQuery.call();
     const records = txResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const data = {
       items: await Promise.all(records.map(formatTx)),
@@ -10253,15 +10293,7 @@ router.get("/:id/claimable-balance-eligibility", async (req, res, next) => {
     }
 
     // Check if account exists
-    let account;
-    try {
-      account = await withHorizonTiming(req, () => server.accounts().accountId(id).call());
-    } catch (err) {
-      if (err.status === 404) {
-        return res.status(404).json(makeAccountNotFoundError(id));
-      }
-      throw err;
-    }
+    await withHorizonTiming(req, () => server.accounts().accountId(id).call());
 
     // Fetch claimable balances sponsored to this account
     const cbResponse = await withHorizonTiming(req, () =>
@@ -10310,7 +10342,7 @@ router.get("/:id/claimable-balance-eligibility", async (req, res, next) => {
 
     return success(res, data);
   } catch (err) {
-    next(err);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
