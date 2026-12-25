@@ -15,7 +15,8 @@
     "seed": "node scripts/seed-testnet.js",
     "seed:testnet": "node scripts/seed-testnet.js",
     "doctor": "node scripts/doctor.js",
-    "new:route": "node scripts/new-route.js"
+    "new:route": "node scripts/new-route.js",
+    "changelog:draft": "node scripts/changelog-draft.js"
   },
   "keywords": [
     "stellar",
