@@ -19,6 +19,7 @@
  */
 
 const { AsyncLocalStorage } = require("async_hooks");
+const { setCacheStatus } = require("./requestContext");
 
 const timingStorage = new AsyncLocalStorage();
 
@@ -30,6 +31,7 @@ const timingStorage = new AsyncLocalStorage();
  * @param {"HIT"|"MISS"|"BYPASS"|"STALE"} status
  */
 function recordCacheStatus(status) {
+  setCacheStatus(status);
   const ctx = timingStorage.getStore();
   if (ctx && !ctx.cacheStatus) {
     ctx.cacheStatus = status;

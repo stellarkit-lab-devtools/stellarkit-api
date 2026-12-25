@@ -2,6 +2,26 @@
 
 This guide explains the Stellar network environment variables and how to configure StellarKit API for development, testing, and production.
 
+## Cluster workers
+
+`CLUSTER_WORKERS` controls the managed Node.js worker pool. It defaults to `1`,
+which runs without clustering; set it to a positive integer or `auto` to use
+available CPUs. The worker count is capped by `CLUSTER_MAX_WORKERS`, which
+defaults to `8`. When multiple workers are enabled, the primary process
+restarts crashed workers with exponential backoff (up to 30 seconds) and stops
+restarting after more than 10 crashes in one minute.
+
+On `SIGTERM` or `SIGINT`, the primary forwards the signal to workers and waits
+`SHUTDOWN_TIMEOUT_MS` (default `10000`) before force-killing remaining workers.
+Each worker has its own in-memory cache and rate-limit state. Configure shared
+stores if those states need to be consistent across workers.
+
+```env
+CLUSTER_WORKERS=auto
+CLUSTER_MAX_WORKERS=8
+SHUTDOWN_TIMEOUT_MS=10000
+```
+
 ## Quick Reference
 
 | Environment | Network | Horizon URL | Use Case |
@@ -163,6 +183,22 @@ See [Logging Guide](./logging.md) for full details on structured logging, log pa
 - High verbosity (debug/trace) should be used temporarily for troubleshooting
 
 ---
+
+## DEBUG_PARAM
+
+**Variable:** `DEBUG_PARAM`
+**Default:** `false`
+
+Set `DEBUG_PARAM=true` to allow `?debug=true` to add upstream call details to
+`meta.debug` for that request. The details include the matched route, cache
+status, total upstream time, and up to 50 upstream calls. Call records include
+only method, path/query, status, and duration; hosts, credentials, and headers
+are omitted, and credential-like query parameters are redacted. Debug responses
+use `Cache-Control: no-store`.
+
+The query parameter is ignored unless the environment flag is enabled. Enabling
+the feature with `NODE_ENV=production` logs a warning at startup. Enable it
+temporarily for troubleshooting and disable it afterward.
 
 ## HORIZON_URL
 

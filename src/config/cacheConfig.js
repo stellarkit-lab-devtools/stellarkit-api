@@ -215,7 +215,7 @@ const cacheTTL = {
   /** /soroban/transactions/:hash — transaction results are immutable once finalized */
   sorobanTransaction: msToSeconds(
     process.env.CACHE_TTL_SOROBAN_TX_MS,
-    30000
+    60000
   ),
 
   /** /network/soroban-stats — scans up to 2,000 operations, so cache for 60 s */

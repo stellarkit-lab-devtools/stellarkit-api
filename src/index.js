@@ -24,6 +24,7 @@ require("dotenv").config();
 const express = require("express");
 const { installProcessHandlers } = require("./services/processHandlers");
 installProcessHandlers({ exit: process.exit });
+const cluster = require("cluster");
 // Live log-level debug window (SIGUSR2 on POSIX platforms)
 require("./services/debugWindow");
 const helmet = require("helmet");
@@ -55,7 +56,11 @@ const bodySizeLimit = require("./middleware/bodySizeLimit");
 const bodyDepthLimit = require("./middleware/bodyDepthLimit");
 const errorHandler = require("./middleware/errorHandler");
 const requestIdMiddleware = require("./middleware/requestId");
-const { requestContextMiddleware } = require("./utils/requestContext");
+const {
+  requestContextMiddleware,
+  warnIfDebugParamEnabledInProduction,
+} = require("./utils/requestContext");
+warnIfDebugParamEnabledInProduction(logger);
 const requestLogger = require("./middleware/requestLogger");
 const metricsCollector = require("./middleware/metricsCollector");
 const apiKeyMiddleware = require("./middleware/apiKeyAuth");
@@ -78,6 +83,7 @@ const transactionsRouter = require("./routes/transactions");
 const txRouter = require("./routes/tx");
 const assetRouter = require("./routes/asset");
 const dexRouter = require("./routes/dex");
+const sep10Router = require("./routes/sep10");
 const { validateAccountId } = require("./utils/validators");
 const { success } = require("./utils/response");
 const { getDocsUrl } = require("./utils/errorTypes");
@@ -455,6 +461,7 @@ app.use("/transactions", transactionsRouter);
 app.use("/tx", txRouter);
 app.use("/asset", etagMiddleware, assetRouter);
 app.use("/dex", etagMiddleware, dexRouter);
+app.use("/sep10", sep10Router);
 app.use("/liquidity-pools", etagMiddleware, liquidityPoolRouter);
 app.use("/assets-overview", etagMiddleware, assetsOverviewRouter);
 app.use("/stream", streamRouter);
@@ -979,6 +986,9 @@ function startServer({
   logger = console,
   setupWebSocketHook = setupWebSocket,
 } = {}) {
+  if (cluster.isWorker) {
+    logger.log(`[workerId=${cluster.worker.id}] Worker starting`);
+  }
   const httpServer = appInstance.listen(port, () => {
     const pkg = require("../package.json");
     const rawCommit = process.env.GIT_SHA || null;
@@ -1006,7 +1016,8 @@ function startServer({
 }
 
 if (require.main === module) {
-  startServer();
+  const { startCluster } = require("./services/clusterManager");
+  if (!startCluster()) startServer();
 }
 
 module.exports = app;

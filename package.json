@@ -5,8 +5,8 @@
   "main": "src/index.js",
   "types": "types/index.d.ts",
   "scripts": {
-    "start": "node src/index.js",
-    "dev": "nodemon src/index.js",
+    "start": "node src/clusterLauncher.js",
+    "dev": "nodemon src/clusterLauncher.js",
     "test": "jest --coverage",
     "test:types": "tsd --files 'sdk/tests/types/**/*.test-d.ts'",
     "typecheck": "tsc -p tsconfig.check.json",

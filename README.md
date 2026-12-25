@@ -1897,6 +1897,19 @@ async function loadAccount(accountId: string) {
 npm test
 ```
 
+### Find routes without tests
+
+```bash
+npm run routes:untested
+npm run routes:untested -- --json
+npm run routes:untested -- --fail-under 1
+```
+
+Routes are matched against test-file path references after concrete path
+segments are normalised to the registered Express parameter pattern.
+`--fail-under N` exits non-zero if any registered route is referenced by fewer
+than `N` test files.
+
 ### Lint
 
 ```bash
@@ -2566,19 +2579,23 @@ The StellarKit API enforces request limits to protect the service and provide fa
 
 - **Default:** 100 requests per 15 minutes (per IP)
 
-When requests are served, the API includes the following response headers so clients can observe and adapt to limits:
+Every rate-limited response includes draft-7 `RateLimit` and
+`RateLimit-Policy` headers alongside the legacy `X-RateLimit-*` family. For
+example, `RateLimit: limit=100, remaining=99, reset=900` and
+`X-RateLimit-Remaining: 99` report the current quota; reset values are seconds
+until the window resets. The values in both header families agree.
 
-- `RateLimit-Limit`: The maximum number of requests allowed in the current window.
-- `RateLimit-Remaining`: How many requests remain in the current window.
-- `RateLimit-Reset`: UNIX epoch timestamp (seconds) when the current window resets.
-
-If a client exceeds the configured limit the API will return HTTP `429 Too Many Requests`. Example HTTP headers for a 429 response:
+If a client exceeds the configured limit the API returns HTTP `429 Too Many
+Requests` and includes `Retry-After` in seconds:
 
 ```
 HTTP/1.1 429 Too Many Requests
-RateLimit-Limit: 100
-RateLimit-Remaining: 0
-RateLimit-Reset: 1710000000
+RateLimit: limit=100, remaining=0, reset=900
+RateLimit-Policy: 100;w=900
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 900
+Retry-After: 900
 Content-Type: application/json
 ```
 
@@ -2594,22 +2611,13 @@ Example JSON body returned on rate limit exceed:
 }
 ```
 
-Configuration
-
-Rate limiting behavior can be adjusted via environment variables — no code changes are required. The API supports the following variables (defaults shown):
-
-- `RATE_LIMIT_MAX_REQUESTS` — Maximum requests per window (default: `100`)
-- `RATE_LIMIT_WINDOW_MINUTES` — Window size in minutes (default: `15`)
-
-After changing environment variables, restart the service for the new values to take effect.
-
 Client recommendations
 
-- Watch `RateLimit-Remaining` and proactively delay requests when it is low.
-- On `429` responses, use the `RateLimit-Reset` timestamp to wait until the window resets.
+- Watch `RateLimit`'s `remaining` value or `X-RateLimit-Remaining` and proactively delay requests when it is low.
+- On `429` responses, use `Retry-After` or either reset value (seconds) to wait before retrying.
 - Implement retries with exponential backoff and jitter instead of tight loops.
 
-Note: This README section documents runtime behavior only — there are intentionally no code changes in this PR.
+See the [Rate Limiting Guide](docs/rate-limiting.md) for rate-limit configuration and endpoint-specific limits.
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
 };
@@ -2864,7 +2872,552 @@ impl ArbiterMembershipContract {
             )
             .unwrap_or(false);
 
-        let expiry = env.storage()
+        let expiry =# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+
+  return { kind: 'UNKNOWN', original: err, message };
+}
+
+  return { kind: 'UNKNOWN', original: err, message };
+}
+
+  return { kind: 'UNKNOWN', original: err, message };
+}
+
+  return { kind: 'UNKNOWN', original: err, message };
+}
+
+  return { kind: 'UNKNOWN', original: err, message };
+}
+ env.storage()
             .persistent()
             .get::<_, u32>(
                 &ArbiterMembershipKey::Expiry(arbiter.clone()),
@@ -3545,7 +4098,552 @@ describe("GET /asset/:code/:issuer/market-cap", () => {
 
       getCurrentPriceXLM.mockResolvedValue(10);
 
-      const response = await request(app).get(url());
+      const# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+
+  # Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+
+  return { kind: 'UNKNOWN', original: err, message };
+}# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+
+  return { kind: 'UNKNOWN', original: err, message };
+}
+# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+
+  return { kind: 'UNKNOWN', original: err, message };
+}# Coordinator Ethereum Listener — Deterministic Range Splitting & Safe Checkpointing
+
+## Overview
+
+Ethereum RPC providers enforce heterogeneous and often undocumented maximum block-range limits for `eth_getLogs` queries. Some providers limit ranges by block span (for example, 1,000, 2,000, or 10,000 blocks), others by the number of returned log entries (for example, 10,000 logs per response), and others by dynamic query execution timeouts.
+
+Previously, when a log query failed, retrying the exact same block range caused the listener to stall indefinitely or loop against a hard provider limit. This README documents how to replace static range retries with a **deterministic range splitter** featuring bounded retries, strict error classification, explicit handling of empty successful ranges, and atomic checkpoint advancement.
+
+---
+
+## Table of Contents
+
+1. [Problem Statement & Design Goals](#1-problem-statement--design-goals)
+2. [Step 1: Inspect Existing Range Selection & Retry Helpers](#2-step-1-inspect-existing-range-selection--retry-helpers)
+3. [Step 2: Error Classification Taxonomy](#3-step-2-error-classification-taxonomy)
+4. [Step 3: Deterministic Range Splitter Architecture](#4-step-3-deterministic-range-splitter-architecture)
+5. [Step 4: Safe Checkpoint Persistence Model](#5-step-4-safe-checkpoint-persistence-model)
+6. [Edge Cases & Operational Behavior](#6-edge-cases--operational-behavior)
+7. [Testing Strategy & Verification Matrix](#7-testing-strategy--verification-matrix)
+8. [Observability & Metrics](#8-observability--metrics)
+9. [Acceptance Criteria Checklist](#9-acceptance-criteria-checklist)
+
+---
+
+## 1. Problem Statement & Design Goals
+
+When the Coordinator Ethereum listener polls for contract events between `fromBlock` and `toBlock`, a naive implementation sends a single `eth_getLogs` call and retries it identically on failure. Under heterogeneous RPC providers, this introduces three failure modes:
+
+1. **Non-convergent retry loops:** A query spanning 5,000 blocks rejected for exceeding a 2,000-block limit will fail on every retry until the process crashes or operators intervene.
+2. **Conflated error semantics:** Treating a range-limit rejection the same as a transient network drop (or worse, a local ABI decoding bug) leads to wasted backoff time or unnecessary splitting on non-recoverable errors.
+3. **Checkpoint corruption:** Advancing the persisted block cursor prematurely—or skipping a subrange that failed—permanently drops on-chain events from the Coordinator's state.
+
+### Design Goals
+
+- **Deterministic forward progress:** Any rejected range that can be split is deterministically bisected (`mid = from + floor((to - from) / 2)`) into bounded subranges until it succeeds or reaches a singleton block (`from == to`).
+- **Strict error separation:** Provider range limits, transient transport failures, and contract/log parsing errors follow distinct handling paths.
+- **Bounded retries:** Transient transport errors use a capped retry budget with backoff; splitting does not infinitely recurse.
+- **Empty range clarity:** A successful RPC response with `logs.length === 0` is a valid terminal state for that subrange and allows checkpoint advancement.
+- **Zero skipped blocks:** The persisted checkpoint only advances after **every** block in a contiguous range has been fetched, parsed, and processed successfully.
+
+---
+
+## 2. Step 1: Inspect Existing Range Selection & Retry Helpers
+
+Before introducing the splitter, audit the Coordinator Ethereum listener codebase to locate:
+
+1. **Range selection logic:**
+   - How `fromBlock` is read from the checkpoint store (last persisted block + 1, or configured start block).
+   - How `toBlock` is capped (head block minus confirmation depth, and any static `maxBlockRange` config).
+2. **RPC client and retry helpers:**
+   - Where `eth_getLogs` (or library equivalents like `provider.getLogs` / `viem.getLogs`) is called.
+   - How existing retry middleware wraps RPC calls (ensure the range splitter sits *outside* or *coordinates with* the transport retry helper so you do not multiply retries exponentially).
+3. **Log decoding and event handler pipeline:**
+   - Where raw RPC logs are parsed against the contract ABI.
+   - Confirm that parsing errors throw a distinct error type rather than being swallowed or wrapped as generic RPC errors.
+4. **Checkpoint persistence:**
+   - Where the last processed block number is written to storage (DB, file, or KV store).
+   - Verify whether checkpoint writes are currently executed per batch, per log, or per poll cycle.
+
+---
+
+## 3. Step 2: Error Classification Taxonomy
+
+The listener must classify every failure into one of three mutually exclusive categories before deciding whether to split, retry, or fail fast.
+
+| Category | Typical Causes / Signals | Required Action |
+| :--- | :--- | :--- |
+| **1. Range-Limit Error** (`RANGE_LIMIT`) | JSON-RPC error codes (`-32005`, `-32602` with range text), HTTP 413, provider messages matching patterns like `"query returned more than"`, `"block range is too wide"`, `"exceeds max block range"`, `"response size exceeded"`, `"limit exceeded"`. | **Split deterministically.** Do not burn transport retries on the same oversized range. If already a singleton (`from == to`), escalate as fatal/unrecoverable for that block. |
+| **2. Transport / Transient Error** (`TRANSPORT`) | Network timeouts (`ETIMEDOUT`, `ECONNRESET`), HTTP `429` (rate limit), HTTP `502`/`503`/`504`, provider node temporarily out of sync. | **Retry same subrange** with bounded exponential backoff + jitter up to `maxTransportRetries`. If retries exhaust, abort the poll cycle without advancing the checkpoint. |
+| **3. Parsing / Domain Error** (`PARSING`) | ABI decoding failure, unknown event signature, malformed log topic/data, schema validation error, downstream DB write failure. | **Do not split and do not blindly retry.** Fail immediately and halt checkpoint advancement so the bad log or bug is surfaced and never skipped. |
+
+### Classification Helper (Reference Interface)
+
+```ts
+export type ListenerErrorKind = 'RANGE_LIMIT' | 'TRANSPORT' | 'PARSING' | 'UNKNOWN';
+
+export interface ClassifiedError {
+  kind: ListenerErrorKind;
+  original: unknown;
+  message: string;
+}
+
+const RANGE_LIMIT_PATTERNS = [
+  /query returned more than/i,
+  /exceeds? max(imum)? (block )?range/i,
+  /block range (is )?too (wide|large)/i,
+  /response size exceeded/i,
+  /log response size/i,
+  /too many results/i,
+];
+
+export function classifyRpcError(err: unknown): ClassifiedError {
+  const message = extractMessage(err);
+  const code = extractCode(err);
+
+  if (code === -32005 || RANGE_LIMIT_PATTERNS.some((re) => re.test(message))) {
+    return { kind: 'RANGE_LIMIT', original: err, message };
+  }
+
+  if (isTransientTransportError(err, code, message)) {
+    return { kind: 'TRANSPORT', original: err, message };
+  }
+
+  if (isParsingError(err)) {
+    return { kind: 'PARSING', original: err, message };
+  }
+
+  return { kind: 'UNKNOWN', original: err, message };
+}
+
+
+ { kind: 'UNKNOWN', original: err, message };
+}
+ response = await request(app).get(url());
 
       expect(response.status).toBe(200);
       expect(response.body.marketCapXLM).toBe(0);

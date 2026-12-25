@@ -10,6 +10,7 @@ const {
 } = require("../utils/errors");
 const logger = require("../utils/logger");
 const { childHeaders, instrumentAgent } = require("../utils/tracePropagation");
+const { recordUpstreamCall } = require("../utils/requestContext");
 
 const NETWORK = process.env.STELLAR_NETWORK || "testnet";
 
@@ -92,7 +93,25 @@ async function fetchHorizon(path = "", options = {}) {
     }
     const timeoutSignal = AbortSignal.timeout(HORIZON_TIMEOUT_MS);
     const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-    const response = await fetch(url.toString(), { ...options, headers, signal });
+    const requestStartedAt = process.hrtime.bigint();
+    let response;
+    try {
+      response = await fetch(url.toString(), { ...options, headers, signal });
+    } catch (error) {
+      recordUpstreamCall({
+        method: options.method || "GET",
+        path: `${url.pathname}${url.search}`,
+        status: null,
+        durationMs: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
+      });
+      throw error;
+    }
+    recordUpstreamCall({
+      method: options.method || "GET",
+      path: `${url.pathname}${url.search}`,
+      status: response.status,
+      durationMs: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
+    });
     if (response.status >= 500) {
       /** @type {import("../utils/errors").ApiError} */
       const error = new Error("Horizon request failed.");
