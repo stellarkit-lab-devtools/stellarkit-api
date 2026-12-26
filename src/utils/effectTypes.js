@@ -65,6 +65,7 @@ const VALID_EFFECT_TYPES = [
  */
 function validateEffectType(type) {
   if (!VALID_EFFECT_TYPES.includes(type)) {
+    /** @type {import("./errors").ApiError} */
     const err = new Error(
       `Unrecognised effect type "${type}". Valid types are: ${VALID_EFFECT_TYPES.join(", ")}.`
     );

@@ -14,6 +14,7 @@ const cacheTTL = require("../config/cacheConfig");
 const { makeOrderBookEmptyError } = require("../utils/errors");
 const StellarKitError = require("../utils/StellarKitError");
 const { offerDetail } = require("../utils/offerDetail");
+const { mapLimit, UPSTREAM_CONCURRENCY } = require("../utils/mapLimit");
 
 router.get("/offers/:offerId", async (req, res, next) => {
   try {
@@ -40,6 +41,217 @@ router.get("/offers/:offerId", async (req, res, next) => {
     next(err);
   }
 });
+
+/**
+ * GET /dex/arbitrage/triangular?base=XLM&assets=12&minProfit=0.5
+ *
+ * Informational scan for three-leg arbitrage cycles: base → A → B → base.
+ * Candidate assets are taken from the most active pairs by volume in recent
+ * trade history. Order books are fetched with bounded concurrency and cached
+ * for 5 seconds. Does NOT model trading fees, latency, or competing bots.
+ */
+router.get("/arbitrage/triangular", async (req, res, next) => {
+  try {
+    const rawBase = req.query.base === undefined ? "XLM" : String(req.query.base);
+    let base;
+    try {
+      base = parseTriangularBase(rawBase);
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        error: { type: "ValidationError", message: err.message },
+      });
+    }
+
+    const rawAssets = req.query.assets === undefined ? "12" : String(req.query.assets);
+    const assetsCount = Number(rawAssets);
+    if (!Number.isInteger(assetsCount) || assetsCount < 1 || assetsCount > 20) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: "Query param 'assets' must be an integer between 1 and 20.",
+        },
+      });
+    }
+
+    const rawMinProfit = req.query.minProfit === undefined ? "0.5" : String(req.query.minProfit);
+    const minProfit = Number(rawMinProfit);
+    if (!Number.isFinite(minProfit) || minProfit < 0 || minProfit > 100) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: "Query param 'minProfit' must be a number between 0 and 100.",
+        },
+      });
+    }
+
+    const fresh = req.query.fresh === true || req.query.fresh === "true";
+    const baseLabel = triangularAssetLabel(base);
+    const candidates = await fetchTriangularCandidates(base, assetsCount, fresh);
+
+    let cycles = [];
+    if (candidates.length >= 2) {
+      const bookKeys = new Set();
+      for (const a of candidates) {
+        bookKeys.add(`${baseLabel}>${triangularAssetLabel(a)}`);
+        bookKeys.add(`${triangularAssetLabel(a)}>${baseLabel}`);
+        for (const b of candidates) {
+          if (a === b) continue;
+          bookKeys.add(`${triangularAssetLabel(a)}>${triangularAssetLabel(b)}`);
+        }
+      }
+
+      const settled = await mapLimit(
+        Array.from(bookKeys),
+        UPSTREAM_CONCURRENCY,
+        async (key) => {
+          const [sellLabel, buyLabel] = key.split(">");
+          const topAsk = await fetchTriangularTopAsk(
+            parseStellarAsset(sellLabel),
+            parseStellarAsset(buyLabel),
+            fresh,
+          );
+          return [key, topAsk];
+        },
+        { settle: true },
+      );
+
+      const books = new Map();
+      for (const result of settled) {
+        if (result.status === "fulfilled") books.set(result.value[0], result.value[1]);
+      }
+
+      for (const a of candidates) {
+        const labelA = triangularAssetLabel(a);
+        const leg1 = books.get(`${baseLabel}>${labelA}`);
+        if (!leg1) continue;
+        for (const b of candidates) {
+          if (a === b) continue;
+          const labelB = triangularAssetLabel(b);
+          const leg2 = books.get(`${labelA}>${labelB}`);
+          const leg3 = books.get(`${labelB}>${baseLabel}`);
+          if (!leg2 || !leg3) continue;
+
+          const multiplier = leg1.price * leg2.price * leg3.price;
+          const profit = (multiplier - 1) * 100;
+          if (profit < minProfit) continue;
+
+          const maxSize = Math.min(
+            leg1.amount,
+            leg2.amount / leg1.price,
+            leg3.amount / (leg1.price * leg2.price),
+          );
+          if (!(maxSize > 0)) continue;
+
+          // Thin top-of-book depth (< 100 base units) means a low-confidence estimate.
+          const confidence = maxSize < 100 ? "low" : (maxSize >= 1000 ? "high" : "medium");
+          cycles.push({
+            legs: [
+              { sell: baseLabel, buy: labelA, price: leg1.price.toFixed(7) },
+              { sell: labelA, buy: labelB, price: leg2.price.toFixed(7) },
+              { sell: labelB, buy: baseLabel, price: leg3.price.toFixed(7) },
+            ],
+            profitPercent: profit.toFixed(7),
+            maxSize: maxSize.toFixed(7),
+            confidence,
+          });
+        }
+      }
+
+      cycles.sort((x, y) => Number(y.profitPercent) - Number(x.profitPercent));
+      cycles = cycles.slice(0, 25);
+    }
+
+    return success(res, {
+      base: baseLabel,
+      cycles,
+      total: cycles.length,
+      informational: true,
+      note: "Informational estimate only: does not model trading fees, latency, or competition.",
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function triangularAssetLabel(asset) {
+  return asset.isNative() ? "XLM:native" : `${asset.getCode()}:${asset.getIssuer()}`;
+}
+
+function parseTriangularBase(raw) {
+  const value = String(raw || "").trim();
+  if (!value) throw new Error("Query param 'base' is required.");
+  if (value.toUpperCase() === "XLM") return Asset.native();
+  return parseStellarAsset(value);
+}
+
+function matchesTriangularAsset(trade, side, asset) {
+  if (asset.isNative()) return trade[`${side}_asset_type`] === "native";
+  return String(trade[`${side}_asset_code`] || "").toUpperCase() === asset.getCode().toUpperCase()
+    && String(trade[`${side}_asset_issuer`] || "").toUpperCase() === asset.getIssuer().toUpperCase();
+}
+
+async function fetchTriangularCandidates(base, count, fresh) {
+  const cacheKey = `dex:triangular-candidates:${triangularAssetLabel(base)}:${count}`;
+  if (!fresh) {
+    const cached = cacheService.get(cacheKey);
+    if (Array.isArray(cached)) return cached.map(parseStellarAsset);
+  }
+
+  const tradesResponse = await server.trades().order("desc").limit(200).call();
+  const volumes = new Map();
+
+  for (const trade of tradesResponse.records || []) {
+    const baseIsTradeBase = matchesTriangularAsset(trade, "base", base);
+    const baseIsTradeCounter = matchesTriangularAsset(trade, "counter", base);
+    if (baseIsTradeBase === baseIsTradeCounter) continue;
+
+    const otherPrefix = baseIsTradeBase ? "counter" : "base";
+    const otherType = trade[`${otherPrefix}_asset_type`];
+    const otherCode = trade[`${otherPrefix}_asset_code`];
+    const otherIssuer = trade[`${otherPrefix}_asset_issuer`];
+    const label = otherType === "native"
+      ? "XLM:native"
+      : (otherCode && otherIssuer ? `${otherCode}:${otherIssuer}` : null);
+    if (!label || label === triangularAssetLabel(base)) continue;
+
+    const volume = parseFloat(baseIsTradeBase ? trade.base_amount : trade.counter_amount) || 0;
+    const entry = volumes.get(label) || { volume: 0, label };
+    entry.volume += volume;
+    volumes.set(label, entry);
+  }
+
+  const ranked = Array.from(volumes.values())
+    .filter((entry) => entry.volume > 0)
+    .sort((a, b) => b.volume - a.volume)
+    .slice(0, count)
+    .map((entry) => entry.label);
+
+  cacheService.set(cacheKey, ranked, cacheTTL.arbitrage);
+  return ranked.map(parseStellarAsset);
+}
+
+async function fetchTriangularTopAsk(selling, buying, fresh) {
+  const cacheKey = `dex:triangular-book:${triangularAssetLabel(selling)}:${triangularAssetLabel(buying)}`;
+  if (!fresh) {
+    const cached = cacheService.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+
+  const orderBook = await server.orderbook(selling, buying).limit(1).call();
+  const ask = (orderBook.asks || [])[0];
+  const price = ask ? Number(ask.price) : NaN;
+  const amount = ask ? Number(ask.amount) : NaN;
+  const topAsk = Number.isFinite(price) && price > 0 && Number.isFinite(amount) && amount > 0
+    ? { price, amount }
+    : null;
+
+  cacheService.set(cacheKey, topAsk, cacheTTL.arbitrage);
+  return topAsk;
+}
 
 /**
  * @route GET /dex/arbitrage/:assetCode/:assetIssuer
@@ -1268,6 +1480,46 @@ router.get("/price-history/:sellAsset/:buyAsset", async (req, res, next) => {
 });
 
 /**
+ * GET /dex/candles/:sellAsset/:buyAsset
+ *
+ * Returns OHLC candle data for a trading pair from Horizon's trade aggregations.
+ * Accepts resolution, startTime, and endTime query parameters.
+ *
+ * Query parameters:
+ *   - resolution: required, one of 1m, 5m, 15m, 1h, 1d (native Horizon resolutions)
+ *   - startTime: optional, ISO 8601 string (defaults to 24h ago)
+ *   - endTime: optional, ISO 8601 string (defaults to now)
+ *   - limit: optional, 1–300 (default 300, max imposed by Horizon)
+ *
+ * Response includes: open, high, low, close, volumes (base and counter), trade count
+ */
+router.get("/candles/:sellAsset/:buyAsset", async (req, res, next) => {
+  try {
+    const { sellAsset, buyAsset } = req.params;
+    const resolution = req.query.resolution;
+    const startTimeStr = req.query.startTime;
+    const endTimeStr = req.query.endTime;
+    const limitStr = req.query.limit;
+
+    // Validate resolution
+    const VALID_RESOLUTIONS = ["1m", "5m", "15m", "1h", "1d"];
+    if (!resolution || !VALID_RESOLUTIONS.includes(resolution)) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: `Query param 'resolution' must be one of: ${VALID_RESOLUTIONS.join(", ")}.`,
+          field: "resolution",
+          receivedValue: resolution,
+        },
+      });
+    }
+
+    // Parse and validate assets
+    let baseAsset, counterAsset;
+    try {
+      baseAsset = parseDexAssetParam(sellAsset);
+      counterAsset = parseDexAssetParam(buyAsset);
  * GET /dex/maker-taker-ratio/:baseAsset/:counterAsset?days=7
  * Returns trade-direction percentages and base-asset volume for a recent pair window.
  * Horizon exposes whether the base asset was sold, but not a maker/taker flag;
@@ -1373,6 +1625,36 @@ router.get("/market-summary/:baseAsset/:counterAsset", async (req, res, next) =>
       });
     }
 
+    // Parse time range
+    let startTime, endTime;
+    try {
+      startTime = startTimeStr ? new Date(startTimeStr) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+      endTime = endTimeStr ? new Date(endTimeStr) : new Date();
+
+      if (isNaN(startTime.getTime())) {
+        throw new Error("Invalid startTime format");
+      }
+      if (isNaN(endTime.getTime())) {
+        throw new Error("Invalid endTime format");
+      }
+      if (startTime >= endTime) {
+        throw new Error("startTime must be before endTime");
+      }
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: `Time range error: ${err.message}. Use ISO 8601 format (e.g. 2024-01-15T12:00:00Z).`,
+        },
+      });
+    }
+
+    // Validate and parse limit
+    let limit = 300;
+    if (limitStr !== undefined) {
+      const parsed = parseInt(limitStr, 10);
+      if (isNaN(parsed) || parsed < 1 || parsed > 300) {
     const cacheKey = `dex:market-summary:${baseAsset}:${counterAsset}`;
     const MARKET_SUMMARY_CACHE_TTL = 60; // 60 seconds
 
@@ -1531,6 +1813,18 @@ router.get("/liquidity-depth/:baseAsset/:counterAsset", async (req, res, next) =
           success: false,
           error: {
             type: "ValidationError",
+            message: "Query param 'limit' must be a number between 1 and 300.",
+          },
+        });
+      }
+      limit = parsed;
+    }
+
+    // Build cache key and check cache
+    const cacheKey = `dex:candles:${sellAsset}:${buyAsset}:${resolution}:${startTime.toISOString()}:${endTime.toISOString()}:${limit}`;
+    const fresh = req.query.fresh === "true";
+
+    if (!fresh) {
             message: "levels must be a positive integer between 1 and 50.",
           },
         });
@@ -1697,6 +1991,45 @@ router.get("/liquidity-concentration/:baseAsset/:counterAsset", async (req, res,
         return success(res, cached);
       }
     }
+
+    // Fetch trade aggregations from Horizon
+    const aggregationsResponse = await server
+      .tradeAggregations(baseAsset, counterAsset)
+      .resolution(resolution)
+      .startTime(startTime.getTime())
+      .endTime(endTime.getTime())
+      .order("asc")
+      .limit(limit)
+      .call();
+
+    const records = aggregationsResponse.records || [];
+
+    // Transform aggregation records to OHLC format
+    const candles = records.map((agg) => ({
+      timestamp: agg.timestamp,
+      open: parseFloat(agg.open),
+      high: parseFloat(agg.high),
+      low: parseFloat(agg.low),
+      close: parseFloat(agg.close),
+      baseVolume: parseFloat(agg.base_volume),
+      counterVolume: parseFloat(agg.counter_volume),
+      tradeCount: agg.trade_count,
+    }));
+
+    const data = {
+      pair: `${sellAsset}/${buyAsset}`,
+      resolution,
+      startTime: startTime.toISOString(),
+      endTime: endTime.toISOString(),
+      candleCount: candles.length,
+      candles,
+    };
+
+    // Cache the result (5 minute TTL for OHLC data)
+    cacheService.set(cacheKey, data, 5 * 60 * 1000);
+    res.set("X-Cache", "MISS");
+
+    return success(res, data);
     res.set("X-Cache", "MISS");
 
     const orderBookResponse = await server

@@ -1,11 +1,15 @@
 const express = require("express");
 const router = express.Router();
 const { server, horizonUrl, NETWORK } = require("../config/stellar");
-const { success } = require("../utils/response");
+const { success, toISOTimestamp } = require("../utils/response");
 const cacheService = require("../services/cache");
 const cacheTTL = require("../config/cacheConfig");
 const { fetchNetworkStatus } = require("../utils/mapNetworkStatus");
 const { cacheKey: buildCacheKey, isFresh } = require("../utils/cacheKey");
+const { singleFlight } = require("../utils/singleFlight");
+
+// Closed ledgers are immutable, so they can be cached for an hour.
+const LEDGER_CACHE_TTL = 60 * 60;
 
 /**
  * GET /network-status
@@ -28,6 +32,7 @@ router.get("/", async (req, res, next) => {
     // collapses onto the single "network-status" entry.
     const cacheKey = buildCacheKey(req, { namespace: "network-status", allowedParams: [] });
     const fresh = isFresh(req);
+    const refresh = () => fetchNetworkStatus(server, { network: NETWORK, horizonUrl });
 
     // Check cache first (unless fresh=true). A fresh request still repopulates
     // the normal key below.
@@ -46,7 +51,7 @@ router.get("/", async (req, res, next) => {
     // Coalesce concurrent cache misses (and ?fresh=true requests) for the
     // same key into a single Horizon call.
     const data = await singleFlight(cacheKey, async () => {
-      const fetched = await fetchNetworkStatus(server, { network: NETWORK, horizonUrl });
+      const fetched = await refresh();
       cacheService.set(cacheKey, fetched, cacheTTL.networkStatus);
       return fetched;
     });
@@ -64,6 +69,9 @@ router.get("/", async (req, res, next) => {
  */
 router.get("/:sequence", async (req, res, next) => {
   const { sequence: rawSequence } = req.params;
+  if (rawSequence === "ledger-timing") {
+    return next();
+  }
   if (!/^\d+$/.test(rawSequence) || !Number.isSafeInteger(Number(rawSequence)) || Number(rawSequence) <= 0) {
     return res.status(400).json({
       success: false,
@@ -129,56 +137,5 @@ router.get("/:sequence", async (req, res, next) => {
   }
 });
 
-/**
- * GET /ledger-timing
- * Analyzes network ledger close time consistency.
- */
-router.get("/ledger-timing", async (req, res, next) => {
-  try {
-    const ledgers = await server.ledgers().order("desc").limit(10).call();
-    const records = ledgers.records || [];
-
-    if (records.length < 2) {
-      return success(res, {
-        avgCloseTimeSeconds: 0,
-        minCloseTime: 0,
-        maxCloseTime: 0,
-        stdDeviation: 0,
-        consistency: "unstable",
-      });
-    }
-
-    const diffs = [];
-    for (let i = 0; i < records.length - 1; i++) {
-      const timeNewer = new Date(records[i].closed_at).getTime();
-      const timeOlder = new Date(records[i + 1].closed_at).getTime();
-      diffs.push((timeNewer - timeOlder) / 1000);
-    }
-
-    const avgCloseTimeSeconds = diffs.reduce((a, b) => a + b, 0) / diffs.length;
-    const minCloseTime = Math.min(...diffs);
-    const maxCloseTime = Math.max(...diffs);
-
-    const variance = diffs.reduce((a, b) => a + Math.pow(b - avgCloseTimeSeconds, 2), 0) / diffs.length;
-    const stdDeviation = Math.sqrt(variance);
-
-    let consistency = "unstable";
-    if (stdDeviation <= 1.0) {
-      consistency = "stable";
-    } else if (stdDeviation <= 2.5) {
-      consistency = "variable";
-    }
-
-    return success(res, {
-      avgCloseTimeSeconds: parseFloat(avgCloseTimeSeconds.toFixed(4)),
-      minCloseTime: parseFloat(minCloseTime.toFixed(4)),
-      maxCloseTime: parseFloat(maxCloseTime.toFixed(4)),
-      stdDeviation: parseFloat(stdDeviation.toFixed(4)),
-      consistency,
-    });
-  } catch (err) {
-    next(err);
-  }
-});
 
 module.exports = router;

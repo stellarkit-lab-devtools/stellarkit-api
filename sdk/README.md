@@ -46,6 +46,10 @@ The build produces:
 - `sdk/dist/cjs/` — CommonJS output for Node.js and bundlers in CJS mode
 - `sdk/dist/esm/` — ESM output for bundlers (Webpack, Vite, Rollup, esbuild)
 
+## API reference
+
+The generated Markdown API reference is in [docs/sdk-api/](../docs/sdk-api/). After changing a public export, run `npm run docs:sdk` to regenerate it. `npm run docs:sdk:check` tells you whether the committed copy is out of date. See [docs/sdk.md](../docs/sdk.md#generated-api-reference).
+
 ## Getting Started
 
 ```javascript

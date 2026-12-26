@@ -109,23 +109,10 @@ module.exports = {
     },
     required: ["source", "destination", "amount"],
   },
-  buildPayment: {
+  simulateTransaction: {
     properties: {
-      source: string,
-      destination: string,
-      amount: { type: ["number", "string"] },
-      assetCode: { type: "string" },
-      assetIssuer: { type: "string" },
-      memo: {
-        type: "object",
-        properties: {
-          type: string,
-          value: { type: "string" },
-        },
-        required: ["type", "value"],
-      },
-      timeout: { type: "integer", minimum: 1 },
+      xdr: string,
     },
-    required: ["source", "destination", "amount"],
+    required: ["xdr"],
   },
 };

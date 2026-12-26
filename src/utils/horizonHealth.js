@@ -9,12 +9,12 @@ const DEFAULT_TIMEOUT_MS = 5000;
  *   - "degraded"    — Horizon responded but slower than slowMs
  *   - "unreachable" — Horizon threw or timed out
  *
- * @param {object} options
- * @param {object} options.server - Stellar SDK Horizon.Server instance.
- * @param {string} options.network - Configured Stellar network name.
+ * @param {object} [options]
+ * @param {any} [options.server] - Stellar SDK Horizon.Server instance.
+ * @param {string} [options.network] - Configured Stellar network name.
  * @param {number} [options.slowMs=2000]
  * @param {number} [options.timeoutMs=5000]
- * @returns {Promise<{ status: "ok"|"degraded"|"unreachable", responseTimeMs: number, network: string }>}
+ * @returns {Promise<{ status: "ok"|"degraded"|"unreachable", responseTimeMs: number, network: string|undefined }>}
  */
 async function getHorizonHealth({
   server,

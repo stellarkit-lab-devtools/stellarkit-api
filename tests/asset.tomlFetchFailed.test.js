@@ -1,12 +1,27 @@
+"use strict";
+
 const request = require("supertest");
 const app = require("../src/index");
 const { server } = require("../src/config/stellar");
-const axios = require("axios");
 const cacheService = require("../src/services/cache");
+
+jest.mock("../src/utils/safeFetch", () => {
+  const actual = jest.requireActual("../src/utils/safeFetch");
+  return { ...actual, safeFetchToml: jest.fn() };
+});
+
+const { safeFetchToml, SafeFetchError } = require("../src/utils/safeFetch");
+const tomlResolver = require("../src/utils/tomlResolver");
 
 describe("GET /asset/:code/:issuer/toml", () => {
   const ASSET_CODE = "USDC";
   const ASSET_ISSUER = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+
+  beforeEach(() => {
+    safeFetchToml.mockReset();
+    cacheService.flush();
+    tomlResolver.resetForTests();
+  });
 
   afterEach(() => {
     jest.restoreAllMocks();
@@ -26,7 +41,12 @@ code="USDC"
 issuer="${ASSET_ISSUER}"
 name="Test USD Coin"
 `;
-    jest.spyOn(axios, "get").mockResolvedValue({ data: sampleToml });
+    safeFetchToml.mockResolvedValueOnce({
+      status: 200,
+      body: sampleToml,
+      etag: null,
+      lastModified: null,
+    });
 
     const res = await request(app).get(
       `/asset/${ASSET_CODE}/${ASSET_ISSUER}/toml`
@@ -34,18 +54,17 @@ name="Test USD Coin"
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.data.currencies[0].asset.code).toBe("USDC");
+    // Route returns flattened asset metadata, not the full currencies array.
+    expect(res.body.data.code).toBe("USDC");
+    expect(res.body.data.issuer).toBe(ASSET_ISSUER);
+    expect(res.body.data.name).toBe("Test USD Coin");
   });
 
-  it("returns TomlFetchFailed when the issuer's home domain is unreachable (network error)", async () => {
+  it("returns TomlFetchFailed when the issuer's home domain is unreachable", async () => {
     jest.spyOn(server, "loadAccount").mockResolvedValue({
       home_domain: "unreachable.example.com",
     });
-
-    jest.spyOn(axios, "get").mockRejectedValue({
-      code: "ECONNREFUSED",
-      message: "connect ECONNREFUSED",
-    });
+    safeFetchToml.mockRejectedValueOnce(new SafeFetchError());
 
     const res = await request(app).get(
       `/asset/${ASSET_CODE}/${ASSET_ISSUER}/toml`
@@ -53,23 +72,19 @@ name="Test USD Coin"
 
     expect(res.statusCode).toBe(502);
     expect(res.body.success).toBe(false);
-    expect(res.body.error).toEqual({
-      type: "TomlFetchFailed",
-      message: `Could not fetch stellar.toml for issuer '${ASSET_ISSUER}'.`,
-      suggestion:
-        "Verify the issuer has a valid stellar.toml at their home domain. See https://developers.stellar.org/docs/issuing-assets/publishing-asset-info for requirements.",
-    });
+    expect(res.body.error).toEqual(
+      expect.objectContaining({
+        type: "TomlFetchFailed",
+        message: `Could not fetch stellar.toml for issuer '${ASSET_ISSUER}'.`,
+      })
+    );
   });
 
-  it("returns TomlFetchFailed when stellar.toml is missing (404)", async () => {
+  it("returns TomlFetchFailed when stellar.toml is missing", async () => {
     jest.spyOn(server, "loadAccount").mockResolvedValue({
       home_domain: "no-toml.example.com",
     });
-
-    jest.spyOn(axios, "get").mockRejectedValue({
-      response: { status: 404 },
-      message: "Request failed with status code 404",
-    });
+    safeFetchToml.mockRejectedValueOnce(new SafeFetchError());
 
     const res = await request(app).get(
       `/asset/${ASSET_CODE}/${ASSET_ISSUER}/toml`

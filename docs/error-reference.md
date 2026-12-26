@@ -362,11 +362,19 @@ Returned for unexpected errors not covered by another error type. In production,
 
 ## Error type reference (continued)
 
+### AccountNotAllowed
+
+**Status:** `403`
+
+This instance only serves the accounts in its allowlist (`ALLOWED_ACCOUNTS` or `ALLOWED_ACCOUNTS_FILE`), and the requested account is not on it. See [Account allowlist](environment-configuration.md#account-allowlist).
+
 ### AccountNotFound
 
 **Status:** `404`
 
-The requested Stellar account does not exist or has not been funded.
+The requested Stellar account does not exist or has not been funded. Every `/account/:id/*` route returns this for a valid address with no account; a malformed address returns `400 InvalidAccountId`.
+
+History routes (such as payments and transactions) still return the history of an account that was merged away. Routes that need its current state return this error.
 
 ### AssetNotFound
 
@@ -463,6 +471,12 @@ A request parameter failed validation.
 **Status:** `400`
 
 The supplied transaction hash is not a valid 64-character hex hash.
+
+### LedgerNotFound
+
+**Status:** `404`
+
+The ledger has not closed yet, or is unknown to the configured Horizon server.
 
 ### MethodNotAllowed
 

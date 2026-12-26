@@ -16,7 +16,7 @@ function qp(param, msg) {
 /**
  * Creates a structured InvalidAccountId error.
  * @param {string} accountId
- * @returns {Error}
+ * @returns {import("./errors").ApiError}
  */
 function makeInvalidAccountIdError(accountId) {
   const value = typeof accountId === "string" ? accountId : "";
@@ -37,6 +37,7 @@ function makeInvalidAccountIdError(accountId) {
     contract_address: "Use a G... account address instead of a C... contract address.",
     secret_seed: "Never share a secret seed. Use the public G... account address instead.",
   };
+  /** @type {import("./errors").ApiError} */
   const err = new Error("The supplied value is not a valid Stellar account address.");
   err.isInvalidAccountId = true;
   err.type = "InvalidAccountId";
@@ -50,9 +51,10 @@ function makeInvalidAccountIdError(accountId) {
  * Creates a structured InvalidAsset error.
  * @param {string} message
  * @param {string} suggestion
- * @returns {Error}
+ * @returns {import("./errors").ApiError}
  */
 function makeInvalidAssetError(message, suggestion) {
+  /** @type {import("./errors").ApiError} */
   const err = new Error(message);
   err.isInvalidAsset = true;
   err.suggestion = suggestion || null;
@@ -67,10 +69,11 @@ function makeInvalidAssetError(message, suggestion) {
  * @param {string} field - Name of the field that failed validation.
  * @param {*} receivedValue - Value supplied by the caller.
  * @param {string} expectedFormat - Expected format description for the field.
- * @returns {Error} A validation error with metadata for API error handling.
+ * @returns {import("./errors").ApiError} A validation error with metadata for API error handling.
  * @throws {Error} Always throws an Error instance populated with validation metadata.
  */
 function makeValidationError(message, field, receivedValue, expectedFormat) {
+  /** @type {import("./errors").ApiError} */
   const err = new Error(message);
   err.isValidation = true;
   err.field = field;
@@ -181,12 +184,13 @@ function validateAssetCode(code) {
  * @throws {Error} Throws an InvalidLimit error when the limit is non-numeric, <= 0, or > max.
  */
 function validateLimit(limit, max = 100) {
-  const parsed = parseInt(limit, 10);
+  const parsed = parseInt(/** @type {string} */ (limit), 10);
   if (isNaN(parsed) || parsed < 1 || parsed > max) {
     const defaultMessage = "limit must be a number between 1 and 100.";
     const message = max !== 100
       ? `limit must be a number between 1 and ${max}.`
       : defaultMessage;
+    /** @type {import("./errors").ApiError} */
     const err = new Error(message);
     err.isInvalidLimit = true;
     err.status = 400;
@@ -299,6 +303,7 @@ function validateCursor(cursor) {
     cursor.trim() === "" ||
     !CURSOR_PATTERN.test(cursor)
   ) {
+    /** @type {import("./errors").ApiError} */
     const err = new Error("The provided cursor value is invalid.");
     err.isInvalidCursor = true;
     err.type = "InvalidCursor";
@@ -360,6 +365,7 @@ function validateISODate(value, field) {
 function validateTransactionHash(hash) {
   const isHex64 = typeof hash === "string" && /^[0-9a-fA-F]{64}$/.test(hash);
   if (!isHex64) {
+    /** @type {import("./errors").ApiError} */
     const err = new Error(`'${hash}' is not a valid transaction hash.`);
     err.isInvalidTransactionHash = true;
     err.type = "InvalidTransactionHash";

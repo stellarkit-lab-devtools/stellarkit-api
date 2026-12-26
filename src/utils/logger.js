@@ -10,6 +10,7 @@
  */
 
 const pino = require("pino");
+const cluster = require("cluster");
 const redactSeeds = require("./redactSeeds");
 
 const LOG_LEVEL = process.env.LOG_LEVEL || "info";
@@ -73,8 +74,15 @@ const { getRequestContext } = require("./requestContext");
  */
 function withRequestContext(firstArg) {
   const context = getRequestContext();
-  if (!context || Object.keys(context).length === 0) return firstArg;
-  return { ...context, ...(firstArg || {}) };
+  const workerContext = cluster.isWorker ? { workerId: cluster.worker.id } : {};
+  if ((!context || Object.keys(context).length === 0) && !Object.keys(workerContext).length) {
+    return firstArg;
+  }
+  const logContext = { ...(context || {}) };
+  delete logContext.debugEnabled;
+  delete logContext.upstreamCalls;
+  delete logContext.totalUpstreamMs;
+  return { ...logContext, ...(firstArg || {}), ...workerContext };
 }
 
 // Pino methods rely on `this`, so call them on the raw logger. The exported
