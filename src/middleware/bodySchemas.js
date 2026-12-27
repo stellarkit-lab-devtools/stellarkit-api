@@ -109,4 +109,10 @@ module.exports = {
     },
     required: ["source", "destination", "amount"],
   },
+  simulateTransaction: {
+    properties: {
+      xdr: string,
+    },
+    required: ["xdr"],
+  },
 };

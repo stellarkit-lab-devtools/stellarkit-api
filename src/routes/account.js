@@ -16,6 +16,7 @@ const {
   validateAccountId,
   validateAssetCode,
   validateLimit,
+  validateOrder,
   validateISODate,
 } = require("../utils/validators");
 const { validateEffectType } = require("../utils/effectTypes");
@@ -55,6 +56,7 @@ const { formatLedgerSequence } = require("../utils/formatLedgerSequence");
 
 const axios = require("axios");
 const { Asset, StrKey } = require("@stellar/stellar-sdk");
+const { requireAccount } = require("../utils/accountLoader");
 const { normalizeAsset, normalizeAssetFromString } = require("../utils/asset");
 const { isNativeAsset, isNonNativeAsset } = require("../utils/assetHelpers");
 const {
@@ -1284,6 +1286,7 @@ router.get("/:id/payments", async (req, res, next) => {
 
     const response = await query.call();
     const rawRecords = response.records || [];
+    await requireAccount(id, { records: rawRecords, fresh: isFresh(req) });
 
     // ── Normalise each record ─────────────────────────────────────────────
     const PAYMENT_TYPES = new Set([
@@ -1603,6 +1606,7 @@ router.get("/:id/trades", async (req, res, next) => {
 
     const tradeResponse = await query.call();
     const records = tradeResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const trades = records
       .filter((trade) => {
@@ -1824,6 +1828,11 @@ router.get("/:id/offers", async (req, res, next) => {
     if (offerId) {
       try {
         const offer = await server.offers().offer(offerId).call();
+        // An offer sold by this account already proves the account exists.
+        await requireAccount(id, {
+          records: offer.seller === id ? [offer] : [],
+          fresh: isFresh(req),
+        });
         return success(res, mapOffer(offer, { expandAssets }));
       } catch (err) {
         if (err.response && err.response.status === 404) {
@@ -1846,6 +1855,7 @@ router.get("/:id/offers", async (req, res, next) => {
 
     const offerResponse = await query.call();
     const records = offerResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
     const offers = records.map((offer) => mapOffer(offer, { expandAssets }));
 
     const nextCursor =
@@ -1869,6 +1879,213 @@ router.get("/:id/offers", async (req, res, next) => {
     } else {
       handleAccountNotFound(err, next, req.params.id);
     }
+  }
+});
+
+// Order-book cache: keyed by "<selling>/<buying>" asset pair.
+// Shared across all concurrent offer-position requests within the same 10-second window.
+const OFFER_POSITION_OB_TTL_MS = 10_000;
+const offerPositionObCache = new Map(); // key → { asks: [], fetchedAt: number }
+
+async function fetchOrderBookCached(selling, buying, concurrencyMap) {
+  const key =
+    (selling.isNative() ? "XLM:native" : `${selling.getCode()}:${selling.getIssuer()}`) +
+    "/" +
+    (buying.isNative() ? "XLM:native" : `${buying.getCode()}:${buying.getIssuer()}`);
+
+  const now = Date.now();
+  const cached = offerPositionObCache.get(key);
+  if (cached && now - cached.fetchedAt < OFFER_POSITION_OB_TTL_MS) {
+    return cached.asks;
+  }
+
+  // Single-flight per pair so concurrent requests share one upstream call.
+  if (concurrencyMap.has(key)) {
+    return concurrencyMap.get(key);
+  }
+
+  const promise = server.orderbook(selling, buying).limit(200).call().then((ob) => {
+    // Our account's offers SELL the selling asset, so they compete with the
+    // ASKS side of this book: every ask is an offer selling `selling` for
+    // `buying`. Horizon returns asks sorted best (lowest price) first.
+    const asks = (ob.asks || []).map((a) => ({
+      price: parseFloat(a.price),
+      amount: parseFloat(a.amount),
+    }));
+    offerPositionObCache.set(key, { asks, fetchedAt: Date.now() });
+    concurrencyMap.delete(key);
+    return asks;
+  }).catch((err) => {
+    concurrencyMap.delete(key);
+    throw err;
+  });
+
+  concurrencyMap.set(key, promise);
+  return promise;
+}
+
+/**
+ * GET /account/:id/offer-position
+ *
+ * For each open offer on the account, returns its position in the order book
+ * for that trading pair — rank, volume ahead of it at strictly better prices,
+ * and how far its price sits from the best available price.
+ *
+ * Acceptance Criteria:
+ *   Returns { offerId, selling, buying, price, amount, rank, volumeAhead,
+ *             priceVsBestPercent, isBestPrice } for every open offer.
+ *   Offers are ranked lowest-price-first within the same selling/buying pair;
+ *   ties share the same rank. volumeAhead is total amount at strictly better
+ *   prices. Order books are fetched once per distinct pair, cached 10 s, with
+ *   bounded concurrency. A pair with no order book returns null fields plus a
+ *   reason. ?limit= defaults to 20 and is capped at 50. Unknown accounts
+ *   return 404; no offers returns an empty list. Amounts and prices are
+ *   seven-decimal strings.
+ *
+ * @example
+ *   GET /account/GABC.../offer-position
+ *   GET /account/GABC.../offer-position?limit=50
+ */
+router.get("/:id/offer-position", async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    validateAccountId(id);
+
+    // Validate and clamp limit
+    const rawLimit = req.query.limit === undefined ? 20 : parseInt(req.query.limit, 10);
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+      const err = new Error("Query parameter 'limit' must be an integer between 1 and 50.");
+      err.isValidation = true;
+      err.field = "limit";
+      err.receivedValue = String(req.query.limit);
+      err.expectedFormat = "1–50";
+      throw err;
+    }
+
+    // Verify account exists (throws AccountNotFound → 404 if not).
+    await withHorizonTiming(req, () => server.loadAccount(id));
+
+    // Fetch the account's open offers (up to `limit`).
+    const offerResponse = await server
+      .offers()
+      .forAccount(id)
+      .limit(rawLimit)
+      .order("asc")
+      .call();
+    const offerRecords = offerResponse.records || [];
+
+    if (offerRecords.length === 0) {
+      return success(res, { items: [], total: 0 });
+    }
+
+    // Bounded concurrency map: prevents N simultaneous identical order-book
+    // fetches for the same pair when this endpoint is hit concurrently.
+    const concurrencyMap = new Map();
+
+    // Collect distinct pairs and fetch their order books (single call per pair).
+    const pairKeys = new Set();
+    for (const offer of offerRecords) {
+      const sellingCode = offer.selling_asset_type === "native" ? "XLM" : offer.selling_asset_code;
+      const sellingIssuer = offer.selling_asset_type === "native" ? null : offer.selling_asset_issuer;
+      const buyingCode = offer.buying_asset_type === "native" ? "XLM" : offer.buying_asset_code;
+      const buyingIssuer = offer.buying_asset_type === "native" ? null : offer.buying_asset_issuer;
+      pairKeys.add(`${sellingCode}:${sellingIssuer || "native"}/${buyingCode}:${buyingIssuer || "native"}`);
+    }
+
+    // Fire all order-book fetches in parallel (deduplicated by fetchOrderBookCached).
+    const pairResults = new Map();
+    await Promise.all(
+      [...pairKeys].map(async (pairKey) => {
+        const [sellingPart, buyingPart] = pairKey.split("/");
+        const [sCode, sIssuer] = sellingPart.split(":");
+        const [bCode, bIssuer] = buyingPart.split(":");
+
+        const selling = sCode === "XLM" && sIssuer === "native"
+          ? Asset.native()
+          : new Asset(sCode, sIssuer);
+        const buying = bCode === "XLM" && bIssuer === "native"
+          ? Asset.native()
+          : new Asset(bCode, bIssuer);
+
+        try {
+          const asks = await fetchOrderBookCached(selling, buying, concurrencyMap);
+          pairResults.set(pairKey, { asks, error: null });
+        } catch (_) {
+          pairResults.set(pairKey, { asks: [], error: "order_book_unavailable" });
+        }
+      })
+    );
+
+    // Build the position result for each offer.
+    const items = offerRecords.map((offer) => {
+      const sellingCode = offer.selling_asset_type === "native" ? "XLM" : offer.selling_asset_code;
+      const sellingIssuer = offer.selling_asset_type === "native" ? null : offer.selling_asset_issuer;
+      const buyingCode = offer.buying_asset_type === "native" ? "XLM" : offer.buying_asset_code;
+      const buyingIssuer = offer.buying_asset_type === "native" ? null : offer.buying_asset_issuer;
+      const pairKey = `${sellingCode}:${sellingIssuer || "native"}/${buyingCode}:${buyingIssuer || "native"}`;
+
+      // Derive offer price (units of buying per unit of selling).
+      let offerPrice;
+      if (offer.price_r && Number(offer.price_r.d) !== 0) {
+        offerPrice = Number(offer.price_r.n) / Number(offer.price_r.d);
+      } else {
+        offerPrice = parseFloat(offer.price || "0");
+      }
+
+      const offerAmount = parseFloat(offer.amount || "0");
+
+      const base = {
+        offerId: offer.id,
+        selling: normalizeAsset(sellingCode, sellingIssuer, offer.selling_asset_type),
+        buying: normalizeAsset(buyingCode, buyingIssuer, offer.buying_asset_type),
+        price: offerPrice.toFixed(7),
+        amount: offerAmount.toFixed(7),
+      };
+
+      const { asks, error } = pairResults.get(pairKey) || { asks: [], error: "order_book_unavailable" };
+
+      if (error || asks.length === 0) {
+        return {
+          ...base,
+          rank: null,
+          volumeAhead: null,
+          priceVsBestPercent: null,
+          isBestPrice: null,
+          reason: error || "empty_order_book",
+        };
+      }
+
+      // Our offer sells `selling` for `buying`, so it competes with the asks
+      // side of the order book. Lower ask prices rank first (they fill first);
+      // offers at an identical price share a rank.
+      const bestPrice = Math.min(...asks.map((a) => a.price));
+
+      // Strictly better = strictly lower price.
+      const betterAsks = asks.filter((a) => a.price < offerPrice - 1e-10);
+      const distinctBetterPrices = new Set(betterAsks.map((a) => a.price.toFixed(7)));
+      const rank = distinctBetterPrices.size + 1;
+
+      // volumeAhead: total amount offered at strictly better (lower) prices.
+      const volumeAhead = betterAsks.reduce((sum, a) => sum + a.amount, 0);
+
+      // priceVsBestPercent: how much worse the offer's price is versus the
+      // best (lowest) ask — positive means further from best.
+      const priceVsBestPercent = bestPrice > 0
+        ? ((offerPrice - bestPrice) / bestPrice) * 100
+        : 0;
+
+      return {
+        ...base,
+        rank,
+        volumeAhead: volumeAhead.toFixed(7),
+        priceVsBestPercent: priceVsBestPercent.toFixed(4),
+        isBestPrice: rank === 1,
+      };
+    });
+
+    return success(res, { items, total: items.length });
+  } catch (err) {
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -2006,6 +2223,11 @@ router.get("/:id/history", async (req, res, next) => {
       operationQuery.call(),
       effectQuery.call(),
     ]);
+
+    await requireAccount(id, {
+      records: [...(operationsResponse.records || []), ...(effectsResponse.records || [])],
+      fresh: isFresh(req),
+    });
 
     const operationItems = (operationsResponse.records || []).map((op) => ({
       id: op.id || `${op.paging_token || op.transaction_hash || "op"}`,
@@ -2476,6 +2698,7 @@ router.get("/:id/effects", async (req, res, next) => {
 
     const response = await withHorizonTiming(req, () => query.call());
     const records = response.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const items = records.map(normalizeEffect);
 
@@ -2707,6 +2930,9 @@ router.get("/:id/claimable-balances", async (req, res, next) => {
 
     const response = await query.call();
     const records = response.records || [];
+    // Balances can name a claimant that was never created, so records alone do
+    // not prove that this account exists.
+    await requireAccount(id, { fresh: isFresh(req) });
 
     // Normalize each balance using the standard shape
     const balances = records.map(normalizeClaimableBalance);
@@ -2749,8 +2975,9 @@ router.get("/:id/analytics", async (req, res, next) => {
         .order("asc")
         .call();
       transactions = response.records || [];
+      await requireAccount(id, { records: transactions, fresh: isFresh(req) });
     } catch (fetchErr) {
-      if (fetchErr && fetchErr.response && fetchErr.response.status === 404) {
+      if (fetchErr && (fetchErr.isAccountNotFound || fetchErr.response?.status === 404)) {
         throw fetchErr;
       }
       transactions = [];
@@ -3893,8 +4120,14 @@ router.get("/:id/reserve-breakdown", async (req, res, next) => {
  * This endpoint has been consolidated into GET /account/:id/sponsorships.
  * Please use that endpoint instead.
  */
-router.get("/:id/sponsorship", (req, res) => {
-  res.status(410).json({
+router.get("/:id/sponsorship", async (req, res, next) => {
+  try {
+    validateAccountId(req.params.id);
+    await requireAccount(req.params.id, { fresh: isFresh(req) });
+  } catch (err) {
+    return handleAccountNotFound(err, next, req.params.id);
+  }
+  return res.status(410).json({
     success: false,
     error: {
       type: "Gone",
@@ -4118,7 +4351,13 @@ router.get("/:id/age", async (req, res, next) => {
   try {
     const { id } = req.params;
     validateAccountId(id);
-    const creation = await fetchAccountCreation(id);
+    const creation = await fetchAccountCreation(id).catch(async (err) => {
+      // An empty history also surfaces as a 404: tell a missing account apart.
+      if (err && err.status === 404 && !err.isAccountNotFound) {
+        await requireAccount(id, { fresh: isFresh(req) });
+      }
+      throw err;
+    });
     return success(
       res,
       buildAccountAgeResponse({
@@ -4479,6 +4718,7 @@ router.get("/:id/inactivity", async (req, res, next) => {
       .call();
 
     if (!txResponse.records || txResponse.records.length === 0) {
+      await requireAccount(id, { fresh: isFresh(req) });
       return success(res, { status: "no_transactions" });
     }
 
@@ -4858,6 +5098,7 @@ router.get("/:id/volume", async (req, res, next) => {
 
       const page = await query.call();
       const records = page.records || [];
+      if (!cursor) await requireAccount(id, { records, fresh: isFresh(req) });
 
       if (records.length === 0) break;
 
@@ -4950,6 +5191,7 @@ router.get("/:id/net-flow", async (req, res, next) => {
 
       const page = await withHorizonTiming(req, () => query.call());
       const records = page.records || [];
+      if (!cursor) await requireAccount(id, { records, fresh: isFresh(req) });
 
       for (const op of records) {
         cursor = op.paging_token;
@@ -5502,6 +5744,7 @@ router.get("/:id/offer-history", async (req, res, next) => {
 
     const opResponse = await query.call();
     const records = opResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const offerOps = records
       .filter((op) =>
@@ -6217,6 +6460,7 @@ router.get("/:id/transaction-stats", async (req, res, next) => {
       .call();
 
     const records = txResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const perAsset = new Map();
 
@@ -6602,7 +6846,7 @@ router.get("/:id/home-domain", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6718,7 +6962,7 @@ router.get("/:id/min-balance", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6745,7 +6989,7 @@ router.get("/:id/flags", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6779,7 +7023,7 @@ router.get("/:id/signers", async (req, res, next) => {
       lastModifiedLedger: account.last_modified_ledger,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6804,6 +7048,7 @@ router.get("/:id/operation-breakdown", async (req, res, next) => {
       .call();
 
     const records = opResponse.records;
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
     const total = records.length;
 
     if (total === 0) {
@@ -6835,7 +7080,7 @@ router.get("/:id/operation-breakdown", async (req, res, next) => {
       leastUsedOperation: breakdown[breakdown.length - 1].type,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -6852,6 +7097,7 @@ router.get("/:id/timeline", async (req, res, next) => {
 
     const opResponse = await query.call();
     const records = opResponse.records;
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const timeline = records.map((op) => {
       const base = {
@@ -6993,7 +7239,7 @@ router.get("/:id/timeline", async (req, res, next) => {
       },
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -7369,7 +7615,7 @@ router.get("/:id/trustline-health", async (req, res, next) => {
       trustlines: trustlines,
     });
   } catch (err) {
-    handleAccountNotFound(err, next);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 
@@ -7600,6 +7846,7 @@ router.get("/:id/transactions", async (req, res, next) => {
 
     const txResponse = await txQuery.call();
     const records = txResponse.records || [];
+    await requireAccount(id, { records: records, fresh: isFresh(req) });
 
     const data = {
       items: await Promise.all(records.map(formatTx)),
@@ -10253,15 +10500,7 @@ router.get("/:id/claimable-balance-eligibility", async (req, res, next) => {
     }
 
     // Check if account exists
-    let account;
-    try {
-      account = await withHorizonTiming(req, () => server.accounts().accountId(id).call());
-    } catch (err) {
-      if (err.status === 404) {
-        return res.status(404).json(makeAccountNotFoundError(id));
-      }
-      throw err;
-    }
+    await withHorizonTiming(req, () => server.accounts().accountId(id).call());
 
     // Fetch claimable balances sponsored to this account
     const cbResponse = await withHorizonTiming(req, () =>
@@ -10310,7 +10549,7 @@ router.get("/:id/claimable-balance-eligibility", async (req, res, next) => {
 
     return success(res, data);
   } catch (err) {
-    next(err);
+    handleAccountNotFound(err, next, req.params.id);
   }
 });
 

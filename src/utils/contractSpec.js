@@ -101,7 +101,7 @@ function processSpecEntryStream(buffer) {
     if (cereal && cereal.XdrReader && typeof xdr.ScSpecEntry.read === "function") {
       const reader = new cereal.XdrReader(buf);
       while (!reader.eof) {
-        entries.push(xdr.ScSpecEntry.read(reader));
+        entries.push(xdr.ScSpecEntry.read(/** @type {any} */ (reader)));
       }
       return entries;
     }
@@ -197,7 +197,8 @@ function parseFunctionsFromWasm(wasmBytes) {
   if (!wasmBytes || !wasmBytes.length) return [];
 
   try {
-    const { contract } = require("@stellar/stellar-sdk");
+    // Spec.fromWasm only exists in newer SDK releases than the installed typings.
+    const contract = /** @type {any} */ (require("@stellar/stellar-sdk").contract);
     if (contract && contract.Spec && typeof contract.Spec.fromWasm === "function") {
       try {
         const spec = contract.Spec.fromWasm(Buffer.from(wasmBytes));

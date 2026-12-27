@@ -64,7 +64,7 @@ async function mapLimit(items, limit, fn, { settle = false } = {}) {
 
 /** Default upstream concurrency limit (overridden by UPSTREAM_CONCURRENCY env var). */
 const UPSTREAM_CONCURRENCY = (() => {
-  const parsed = parseInt(process.env.UPSTREAM_CONCURRENCY, 10);
+  const parsed = parseInt(/** @type {string} */ (process.env.UPSTREAM_CONCURRENCY), 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 5;
 })();
 

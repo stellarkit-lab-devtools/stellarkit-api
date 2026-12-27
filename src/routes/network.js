@@ -1,7 +1,9 @@
 const express = require("express");
 const router = express.Router();
 const { server, fetchHorizon } = require("../config/stellar");
-const { success } = require("../utils/response");
+const { success, toISOTimestamp } = require("../utils/response");
+const { cacheKey: buildCacheKey, isFresh } = require("../utils/cacheKey");
+const { parsePaginationParams, resolveCursorForPage } = require("../utils/pagination");
 const StellarKitError = require("../utils/StellarKitError");
 const cacheService = require("../services/cache");
 const cacheTTL = require("../config/cacheConfig");
@@ -376,6 +378,8 @@ router.get("/recommended-fee", async (req, res, next) => {
   }
 });
 
+const LEDGER_TIMING_DEFAULT_WINDOW = 100;
+const LEDGER_TIMING_MAX_WINDOW = 200;
 const LEDGER_TIMING_CACHE_TTL = 10;
 
 const LEDGER_HISTORY_DEFAULT_LIMIT = 10;
@@ -384,13 +388,39 @@ const LEDGER_HISTORY_CACHE_TTL = 10;
 
 /**
  * GET /network/ledger-timing
- * Computes average ledger close time from the last 10 ledgers.
- * Returns averageClosureTimeSeconds, lastLedgerSequence, lastLedgerClosedAt, expectedNextLedgerAt.
- * Cached for 10 seconds.
+ * Computes close-time statistics for the recent ledger window.
+ *
+ * Query params:
+ *   - window (number, 2–200, default: 100)
+ *   - fresh (boolean, default: false)
  */
 router.get("/ledger-timing", async (req, res, next) => {
   try {
-    const cacheKey = "network-ledger-timing";
+    const rawWindow =
+      req.query.window !== undefined
+        ? req.query.window
+        : LEDGER_TIMING_DEFAULT_WINDOW;
+    const windowText = String(rawWindow).trim();
+    const window = /^\d+$/.test(windowText)
+      ? parseInt(windowText, 10)
+      : NaN;
+
+    if (
+      !Number.isInteger(window) ||
+      String(rawWindow).trim() === "" ||
+      window < 2 ||
+      window > LEDGER_TIMING_MAX_WINDOW
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          type: "ValidationError",
+          message: `window must be an integer between 2 and ${LEDGER_TIMING_MAX_WINDOW}.`,
+        },
+      });
+    }
+
+    const cacheKey = `network-ledger-timing:${window}`;
     const fresh = isFreshRequest(req.query);
 
     if (!fresh) {
@@ -402,42 +432,89 @@ router.get("/ledger-timing", async (req, res, next) => {
     }
 
     const ledgerResponse = await withHorizonTiming(req, () =>
-      server.ledgers().order("desc").limit(10).call()
+      server.ledgers().order("desc").limit(window).call()
     );
     const records = ledgerResponse.records || [];
 
-    if (records.length < 2) {
-      return success(res, {
-        averageClosureTimeSeconds: 0,
-        lastLedgerSequence: records[0] ? records[0].sequence : null,
-        lastLedgerClosedAt: records[0] ? records[0].closed_at : null,
-        expectedNextLedgerAt: null,
-      });
+    const ordered = records
+      .filter((ledger) => Number.isFinite(new Date(ledger.closed_at).getTime()))
+      .slice()
+      .sort(
+        (a, b) =>
+          new Date(a.closed_at).getTime() - new Date(b.closed_at).getTime()
+      );
+
+    const intervals = [];
+    for (let i = 1; i < ordered.length; i++) {
+      const seconds =
+        (new Date(ordered[i].closed_at).getTime() -
+          new Date(ordered[i - 1].closed_at).getTime()) /
+        1000;
+      if (Number.isFinite(seconds) && seconds >= 0) intervals.push(seconds);
     }
 
-    const diffs = [];
-    for (let i = 0; i < records.length - 1; i++) {
-      const newer = new Date(records[i].closed_at).getTime();
-      const older = new Date(records[i + 1].closed_at).getTime();
-      diffs.push((newer - older) / 1000);
+    const sortedIntervals = intervals.slice().sort((a, b) => a - b);
+    const average =
+      sortedIntervals.length === 0
+        ? null
+        : sortedIntervals.reduce((sum, value) => sum + value, 0) /
+          sortedIntervals.length;
+
+    let median = null;
+    if (sortedIntervals.length === 1) {
+      median = sortedIntervals[0];
+    } else if (sortedIntervals.length > 1) {
+      const middle = Math.floor(sortedIntervals.length / 2);
+      median =
+        sortedIntervals.length % 2 === 0
+          ? (sortedIntervals[middle - 1] + sortedIntervals[middle]) / 2
+          : sortedIntervals[middle];
     }
 
-    const averageClosureTimeSeconds = parseFloat(
-      (diffs.reduce((a, b) => a + b, 0) / diffs.length).toFixed(4)
-    );
+    const p95 =
+      sortedIntervals.length === 0
+        ? null
+        : sortedIntervals[
+            Math.min(
+              sortedIntervals.length - 1,
+              Math.ceil(sortedIntervals.length * 0.95) - 1
+            )
+          ];
+    const maximum =
+      sortedIntervals.length === 0
+        ? null
+        : sortedIntervals[sortedIntervals.length - 1];
 
-    const lastLedger = records[0];
-    const lastLedgerSequence = lastLedger.sequence;
-    const lastLedgerClosedAt = lastLedger.closed_at;
-    const expectedNextLedgerAt = new Date(
-      new Date(lastLedgerClosedAt).getTime() + averageClosureTimeSeconds * 1000
-    ).toISOString();
+    const latest = ordered.length > 0
+      ? ordered[ordered.length - 1]
+      : records.length > 0
+        ? records[0]
+        : null;
+    const latestCloseTime = latest
+      ? new Date(latest.closed_at).getTime()
+      : NaN;
+    const latestLedgerAgeSeconds = Number.isFinite(latestCloseTime)
+      ? Math.max(0, Math.round((Date.now() - latestCloseTime) / 1000))
+      : null;
 
     const data = {
-      averageClosureTimeSeconds,
-      lastLedgerSequence,
-      lastLedgerClosedAt,
-      expectedNextLedgerAt,
+      window,
+      average,
+      averageIntervalSeconds: average,
+      median,
+      medianIntervalSeconds: median,
+      p95,
+      p95IntervalSeconds: p95,
+      maximum,
+      maximumIntervalSeconds: maximum,
+      firstSequence: ordered.length > 0
+        ? formatLedgerSequence(ordered[0].sequence)
+        : null,
+      lastSequence: latest ? formatLedgerSequence(latest.sequence) : null,
+      sampleCount: intervals.length,
+      latestLedgerAgeSeconds,
+      latestLedgerClosedAt: latest ? latest.closed_at : null,
+      insufficientData: intervals.length === 0,
     };
 
     cacheService.set(cacheKey, data, LEDGER_TIMING_CACHE_TTL);
@@ -1281,6 +1358,122 @@ router.get("/fee-bump-stats", async (req, res, next) => {
     return success(res, data, meta);
   } catch (err) {
     next(err);
+  }
+});
+
+// Horizon stores ledger sequences as signed 32-bit integers.
+const MAX_LEDGER_SEQUENCE = 2 ** 31 - 1;
+
+function makeLedgerNotFoundError(sequence) {
+  return new StellarKitError(
+    `Ledger ${sequence} was not found.`,
+    404,
+    "LedgerNotFound",
+    undefined,
+    "The ledger may not have closed yet, or may be older than this Horizon server's history.",
+  );
+}
+
+function mapLedgerTransaction(tx) {
+  return {
+    hash: tx.hash,
+    sourceAccount: tx.source_account,
+    feeAccount: tx.fee_account || tx.source_account,
+    operationCount: tx.operation_count,
+    feeChargedStroops: Number(tx.fee_charged),
+    successful: tx.successful,
+    createdAt: toISOTimestamp(tx.created_at),
+    memoType: tx.memo_type,
+    memo: tx.memo ?? null,
+  };
+}
+
+/**
+ * GET /network/ledgers/:sequence/transactions
+ * Lists the transactions included in one closed ledger.
+ *
+ * Query params:
+ *   - limit (1–200, default 20), order (asc|desc, default desc), cursor or page
+ *   - includeFailed ("true" to include failed transactions, default false)
+ *   - fresh ("true" bypasses the cache)
+ *
+ * Errors:
+ *   400 — sequence is not a positive integer, or pagination is invalid
+ *   404 — LedgerNotFound: the ledger is in the future or unknown to Horizon
+ */
+router.get("/ledgers/:sequence/transactions", async (req, res, next) => {
+  const { sequence: rawSequence } = req.params;
+  try {
+    if (!/^\d+$/.test(rawSequence) || Number(rawSequence) < 1) {
+      const err = new Error("Ledger sequence must be a positive integer.");
+      err.isValidation = true;
+      err.field = "sequence";
+      err.receivedValue = rawSequence.slice(0, 50);
+      err.expectedFormat = "positive integer";
+      throw err;
+    }
+
+    const { limit, order, cursor, page } = parsePaginationParams(req.query, 200);
+    const sequence = Number(rawSequence);
+    if (sequence > MAX_LEDGER_SEQUENCE) throw makeLedgerNotFoundError(rawSequence.slice(0, 50));
+
+    const includeFailed = String(req.query.includeFailed).toLowerCase() === "true";
+    const cacheKey = buildCacheKey(
+      { query: { limit, order, cursor, page, includeFailed } },
+      {
+        namespace: `ledger-transactions:${sequence}`,
+        allowedParams: ["limit", "order", "cursor", "page", "includeFailed"],
+      },
+    );
+
+    if (!isFresh(req)) {
+      const cached = cacheService.get(cacheKey);
+      if (cached) {
+        res.set("X-Cache", "HIT");
+        return success(res, cached.data, { meta: cached.meta });
+      }
+    }
+
+    const buildQuery = (count, from) => {
+      const query = server
+        .transactions()
+        .forLedger(sequence)
+        .includeFailed(includeFailed)
+        .limit(count)
+        .order(order);
+      return from ? query.cursor(from) : query;
+    };
+
+    const records = await withHorizonTiming(req, async () => {
+      const startCursor = page
+        ? await resolveCursorForPage(buildQuery, page, limit, order)
+        : cursor;
+      const response = await buildQuery(limit, startCursor).call();
+      const found = response.records || [];
+      // An empty page is valid for a closed ledger, but must not hide (or cache)
+      // one that does not exist yet.
+      if (found.length === 0) await server.ledgers().ledger(sequence).call();
+      return found;
+    });
+
+    const hasMore = records.length === limit;
+    const data = { items: records.map(mapLedgerTransaction) };
+    const meta = {
+      count: records.length,
+      limit,
+      order,
+      nextCursor: hasMore ? records[records.length - 1].paging_token : null,
+      hasMore,
+    };
+
+    cacheService.set(cacheKey, { data, meta }, cacheTTL.ledgerTransactions);
+    res.set("X-Cache", "MISS");
+    return success(res, data, { meta });
+  } catch (err) {
+    if (err && err.response && err.response.status === 404) {
+      return next(makeLedgerNotFoundError(rawSequence));
+    }
+    return next(err);
   }
 });
 

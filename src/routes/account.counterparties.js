@@ -2,10 +2,10 @@ const express = require("express");
 const router = express.Router();
 const registerParamValidation = require("../middleware/validateRouteParams");
 registerParamValidation(router);
-const { server, NETWORK } = require("../config/stellar");
 const { success } = require("../utils/response");
 const { validateAccountId } = require("../utils/validators");
-const { makeAccountNotFoundError } = require("../utils/errors");
+const { requireAccount } = require("../utils/accountLoader");
+const { isFresh } = require("../utils/cacheKey");
 
 /**
  * GET /account/:id/counterparties
@@ -15,20 +15,12 @@ const { makeAccountNotFoundError } = require("../utils/errors");
 router.get("/:id/counterparties", async (req, res, next) => {
   try {
     const { id } = req.params;
-    // Basic validation (same relaxed check as elsewhere)
-    if (!id || typeof id !== "string" || !id.startsWith("G")) {
-      const err = new Error("Invalid account ID.");
-      err.isValidation = true;
-      err.status = 400;
-      return next(err);
-    }
+    validateAccountId(id);
     // Verify account exists via Horizon (ignore errors for placeholder accounts)
     try {
-      await server.loadAccount(id);
+      await requireAccount(id, { fresh: isFresh(req) });
     } catch (e) {
-      if (e.response && e.response.status === 404) {
-        return next(makeAccountNotFoundError(id, NETWORK));
-      }
+      if (e.isAccountNotFound) return next(e);
       // For other errors, continue with empty data
     }
     // Placeholder implementation – return empty counterparties list

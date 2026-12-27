@@ -1,0 +1,16 @@
+{
+  "name": "stellarkit-browser-demo",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Vite + vanilla JS demo that calls StellarKit through a server-side proxy, so no API key ships to the browser.",
+  "scripts": {
+    "demo": "node run-demo.js",
+    "proxy": "node proxy.js",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^5.4.0"
+  }
+}

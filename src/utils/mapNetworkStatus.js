@@ -6,9 +6,9 @@ const { formatLedgerSequence } = require("./formatLedgerSequence");
  * Maps a Horizon GET / (serverInfo/root) payload plus the latest ledger
  * record onto the normalised StellarKit /network-status shape.
  *
- * @param {object} info - Raw Horizon serverInfo/root response (snake_case).
- * @param {object} [latest={}] - Latest ledger record from server.ledgers().
- * @param {{ network: string, horizonUrl: string }} context
+ * @param {any} info - Raw Horizon serverInfo/root response (snake_case).
+ * @param {any} [latest={}] - Latest ledger record from server.ledgers().
+ * @param {{ network?: string, horizonUrl?: string }} [context]
  * @returns {object} CamelCase network status payload.
  */
 function mapNetworkStatus(info, latest = {}, { network, horizonUrl } = {}) {
@@ -54,7 +54,7 @@ function mapNetworkStatus(info, latest = {}, { network, horizonUrl } = {}) {
  *
  * `server.serverInfo()` is an alias for Horizon.Server#root (GET /).
  *
- * @param {object} server - Stellar SDK Horizon.Server instance.
+ * @param {any} server - Stellar SDK Horizon.Server instance.
  * @param {{ network: string, horizonUrl: string }} context
  */
 async function fetchNetworkStatus(server, context) {

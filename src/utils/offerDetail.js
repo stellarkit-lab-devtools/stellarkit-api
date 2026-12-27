@@ -3,7 +3,7 @@ const { formatAmount } = require("./formatAmount");
 
 const SCALE = 10000000n;
 function stroops(value) {
-  const [whole, fraction] = formatAmount(value).split(".");
+  const [whole, fraction] = /** @type {string} */ (formatAmount(value)).split(".");
   return BigInt(whole) * SCALE + BigInt(fraction);
 }
 function decimal(value) {

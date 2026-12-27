@@ -25,12 +25,13 @@ require("./utils/hashAccounts").assertLogHashConfig();
 const express = require("express");
 const { installProcessHandlers } = require("./services/processHandlers");
 installProcessHandlers({ exit: process.exit });
+const cluster = require("cluster");
 // Live log-level debug window (SIGUSR2 on POSIX platforms)
 require("./services/debugWindow");
 const helmet = require("helmet");
 const hpp = require("hpp");
 const cors = require("cors");
-const compression = require("compression");
+const { responseCompression } = require("./middleware/responseCompression");
 
 const logger = require("./utils/logger");
 const { parseStellarAmount } = require("./utils/parseStellarAmount");
@@ -47,13 +48,20 @@ const { cacheKey: buildCacheKey } = require("./utils/cacheKey");
 
 const rateLimiter = require("./middleware/rateLimiter");
 const { buildDisabledRoutesMiddleware } = require("./middleware/disabledRoutes");
+const { buildAllowedAccountsMiddleware } = require("./middleware/allowedAccounts");
+const { loadAllowedAccounts } = require("./config/allowedAccounts");
 const readinessProbe = require("./services/readinessProbe");
 const restrictHttpMethods = require("./middleware/restrictHttpMethods");
 const contentTypeValidator = require("./middleware/contentTypeValidator");
 const bodySizeLimit = require("./middleware/bodySizeLimit");
+const bodyDepthLimit = require("./middleware/bodyDepthLimit");
 const errorHandler = require("./middleware/errorHandler");
 const requestIdMiddleware = require("./middleware/requestId");
-const { requestContextMiddleware } = require("./utils/requestContext");
+const {
+  requestContextMiddleware,
+  warnIfDebugParamEnabledInProduction,
+} = require("./utils/requestContext");
+warnIfDebugParamEnabledInProduction(logger);
 const requestLogger = require("./middleware/requestLogger");
 const metricsCollector = require("./middleware/metricsCollector");
 const apiKeyMiddleware = require("./middleware/apiKeyAuth");
@@ -76,6 +84,7 @@ const transactionsRouter = require("./routes/transactions");
 const txRouter = require("./routes/tx");
 const assetRouter = require("./routes/asset");
 const dexRouter = require("./routes/dex");
+const sep10Router = require("./routes/sep10");
 const { validateAccountId } = require("./utils/validators");
 const { success } = require("./utils/response");
 const { getDocsUrl } = require("./utils/errorTypes");
@@ -89,6 +98,7 @@ const metricsRouter = require("./routes/metrics");
 const sorobanRouter = require("./routes/soroban");
 const networkRouter = require("./routes/network");
 const assetsOverviewRouter = require("./routes/assetsOverview");
+const signaturesRouter = require("./routes/signatures");
 
 const app = express();
 // Disable server identification header for security
@@ -224,8 +234,7 @@ app.use(helmet());
 app.use(require("./routes/securityTxt"));
 // Reject TRACE/CONNECT/OPTIONS/PUT/HEAD/etc. before CORS or route handlers
 app.use(restrictHttpMethods);
-// Skip compression for responses smaller than 1 KB ΓÇö gzip headers alone can exceed tiny payloads
-app.use(compression({ threshold: 1024 }));
+app.use(responseCompression);
 // CORS configuration
 const allowedOriginsEnv = process.env.ALLOWED_ORIGINS;
 if (allowedOriginsEnv) {
@@ -270,6 +279,7 @@ app.use("/tx/decode", (err, req, res, next) => {
   next();
 });
 app.use(bodySizeLimit);
+app.use(bodyDepthLimit());
 app.use(rejectDuplicateQueryParams);
 app.use(hpp({ whitelist: ["limit", "order", "cursor", "operations"] }));
 
@@ -441,6 +451,8 @@ accountsBatchRouter.post("/multisig-info", validateBody(schemas.multisigInfo), a
   }
 });
 app.use("/accounts", accountsBatchRouter);
+// Must stay ahead of every /account router: blocked accounts get no upstream call.
+app.use("/account/:id", buildAllowedAccountsMiddleware(loadAllowedAccounts()));
 app.use("/account", etagMiddleware, accountRouter);
 app.use("/account", recurringPaymentsRouter);
 app.use("/account", etagMiddleware, accountCounterpartiesRouter);
@@ -449,6 +461,7 @@ app.use("/transactions", transactionsRouter);
 app.use("/tx", txRouter);
 app.use("/asset", etagMiddleware, assetRouter);
 app.use("/dex", etagMiddleware, dexRouter);
+app.use("/sep10", sep10Router);
 app.use("/liquidity-pools", etagMiddleware, liquidityPoolRouter);
 app.use("/assets-overview", etagMiddleware, assetsOverviewRouter);
 app.use("/stream", streamRouter);
@@ -458,6 +471,7 @@ app.use("/claimable-balances", etagMiddleware, claimableBalancesRouter);
 app.use("/cache", cacheStatsRouter);
 app.use("/metrics", metricsRouter);
 app.use("/webhooks", webhooksRouter);
+app.use("/signatures", signaturesRouter);
 app.use("/soroban", sorobanRouter);
 app.use("/network", etagMiddleware, networkRouter);
 const transactionEffectsRouter = require("./routes/transaction.effects");
@@ -813,6 +827,11 @@ app.get("/", (req, res) => {
         },
         {
           method: "GET",
+          path: "/network/ledgers/:sequence/transactions",
+          description: "Transactions included in a closed ledger (?includeFailed=true adds failed ones)",
+        },
+        {
+          method: "GET",
           path: "/network/validators",
           description: "Current validator list grouped by organisation",
         },
@@ -967,6 +986,9 @@ function startServer({
   logger = console,
   setupWebSocketHook = setupWebSocket,
 } = {}) {
+  if (cluster.isWorker) {
+    logger.log(`[workerId=${cluster.worker.id}] Worker starting`);
+  }
   const httpServer = appInstance.listen(port, () => {
     const pkg = require("../package.json");
     const rawCommit = process.env.GIT_SHA || null;
@@ -994,7 +1016,8 @@ function startServer({
 }
 
 if (require.main === module) {
-  startServer();
+  const { startCluster } = require("./services/clusterManager");
+  if (!startCluster()) startServer();
 }
 
 module.exports = app;

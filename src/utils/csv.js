@@ -43,6 +43,7 @@ function parseExportFormat(value) {
   if (value === undefined) return "json";
   const format = String(value).toLowerCase();
   if (format !== "json" && format !== "csv") {
+    /** @type {import("./errors").ApiError} */
     const err = new Error(`Unsupported format "${value}". Use "json" or "csv".`);
     err.isValidation = true;
     err.field = "format";

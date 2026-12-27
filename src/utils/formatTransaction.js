@@ -10,7 +10,7 @@ function formatTransaction(tx) {
   return {
     id: tx.id,
     hash: tx.hash,
-    ledger: typeof tx.ledger === "number" ? tx.ledger : tx.ledger_attr,
+    ledger: tx.ledger,
     created_at: toISOTimestamp(tx.created_at),
     source_account: tx.source_account,
     fee_charged: tx.fee_charged,
@@ -19,7 +19,6 @@ function formatTransaction(tx) {
     result_xdr: tx.result_xdr,
     result_meta_xdr: tx.result_meta_xdr,
     memo_type: tx.memo_type,
-    ledger: tx.ledger,
     createdAt: toISOTimestamp(tx.created_at),
     sourceAccount: tx.source_account,
     feeCharged: tx.fee_charged,

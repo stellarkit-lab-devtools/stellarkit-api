@@ -9,6 +9,7 @@ const DEFAULT_DOCS_BASE_URL =
 
 /** type -> exact heading text in docs/error-reference.md */
 const ERROR_TYPES = {
+  AccountNotAllowed: "AccountNotAllowed",
   AccountNotFound: "AccountNotFound",
   AssetNotFound: "AssetNotFound",
   ConfigError: "ConfigError",
@@ -29,6 +30,7 @@ const ERROR_TYPES = {
   InvalidLimit: "InvalidLimit",
   InvalidParameter: "InvalidParameter",
   InvalidTransactionHash: "InvalidTransactionHash",
+  LedgerNotFound: "LedgerNotFound",
   LiquidityPoolNotFound: "LiquidityPoolNotFound",
   MethodNotAllowed: "MethodNotAllowed",
   NoLedgerData: "NoLedgerData",

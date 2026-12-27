@@ -81,6 +81,7 @@ Ce projet est idéal pour :
 | GET | `/network-status` | Dernier ledger, frais et informations du protocole | `fresh` |
 | GET | `/network-status/:sequence` | Données normalisées pour un ledger fermé (cache d'une heure) | `sequence` |
 | GET | `/network/ledger-timing` | Analyser la cohérence du temps de fermeture du ledger | — |
+| GET | `/network/ledgers/:sequence/transactions` | Transactions d'un ledger fermé (cache d'une heure) | `limit`, `order`, `cursor`, `includeFailed`, `fresh` |
 | GET | `/network/validators` | Liste des validateurs actuels regroupés par organisation | `fresh` |
 | GET | `/network/validator-quorum` | État actuel de la santé du quorum | `fresh` |
 | GET | `/network/base-fee` | Frais de base actuels du réseau en stroops et XLM | `fresh` |

@@ -15,6 +15,10 @@
     "message": "The requested resource was not found.",
     "suggestion": "Verify the identifier is correct and exists on the network."
   },
+  "AccountNotAllowed": {
+    "message": "This account is not served by this API instance.",
+    "suggestion": "Ask the operator of this instance to add the account to its allowlist."
+  },
   "AccountNotFound": {
     "message": "Account not found on the Stellar network.",
     "suggestion": "Verify the account address is correct and that it has been funded."

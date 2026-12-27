@@ -112,6 +112,7 @@ function parsePaginationParams(query = {}, maxLimit = 100) {
     const rawPage = query.page;
     const parsed = Number(rawPage);
     if (!Number.isInteger(parsed) || parsed < 1) {
+      /** @type {import("./errors").ApiError} */
       const err = new Error(
         "Query parameter 'page': must be a positive integer (e.g. 1, 2, 3).",
       );

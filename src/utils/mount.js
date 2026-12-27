@@ -11,13 +11,13 @@ const mountedRoutes = [];
 /**
  * Mount a router at a prefix and record it for endpoint discovery.
  * 
- * @param {Express app} app - The Express application
+ * @param {any} app - The Express application
  * @param {string} prefix - The URL prefix (e.g., '/api', '/account')
- * @param {Express Router} router - The router to mount
- * @param {Object} options - Optional configuration
- * @param {string} options.description - Description of this route group
- * @param {string} options.kind - Type of route: 'http' (default), 'sse', 'websocket'
- * @returns {Express Router} The router that was mounted (for chaining)
+ * @param {import('express').Router} router - The router to mount
+ * @param {Object} [options] - Optional configuration
+ * @param {string} [options.description] - Description of this route group
+ * @param {string} [options.kind] - Type of route: 'http' (default), 'sse', 'websocket'
+ * @returns {import('express').Router} The router that was mounted (for chaining)
  */
 function mount(app, prefix, router, options = {}) {
   // Record this mount for endpoint discovery
@@ -56,8 +56,8 @@ function clearMountedRoutes() {
  * that will be included in the GET / endpoint list.
  * 
  * @param {string} text - Description of the route
- * @param {Object} options - Route options
- * @param {string} options.kind - 'http' (default), 'sse', 'websocket'
+ * @param {Object} [options] - Route options
+ * @param {string} [options.kind] - 'http' (default), 'sse', 'websocket'
  */
 function describe(text, options = {}) {
   return (req, res, next) => {
@@ -72,7 +72,7 @@ function describe(text, options = {}) {
  * Extract all endpoints from an Express app by walking the router stack.
  * Returns sorted list by path then method.
  * 
- * @param {Express app} app - The Express application
+ * @param {any} app - The Express application
  * @returns {Array} Array of { method, path, description, kind }
  */
 function extractEndpoints(app) {

@@ -6,6 +6,22 @@ const HASH_MEMO_BYTES = 32;
 const UINT64_MAX = 18446744073709551615n;
 const VALID_MEMO_TYPES = ["none", "text", "id", "hash", "return"];
 
+/**
+ * @typedef {object} MemoValidation
+ * @property {boolean} valid
+ * @property {string} type
+ * @property {string|null} value
+ * @property {number|null} byteLength - null when the length was not computed.
+ * @property {string|null} error
+ */
+
+/**
+ * @param {string} type
+ * @param {any} value
+ * @param {string} error
+ * @param {number|null} [byteLength]
+ * @returns {MemoValidation}
+ */
 function invalidMemo(type, value, error, byteLength = null) {
   return {
     valid: false,
@@ -41,6 +57,7 @@ function decodeBase64ToHex(value) {
  */
 function decodeMemo(type, value) {
   if (!type) {
+    /** @type {import("./errors").ApiError} */
     const err = new Error("Missing memo type");
     err.isValidation = true;
     throw err;
@@ -57,6 +74,7 @@ function decodeMemo(type, value) {
   };
 
   if (!Object.prototype.hasOwnProperty.call(descriptions, t)) {
+    /** @type {import("./errors").ApiError} */
     const err = new Error(`Unsupported memo type: ${type}`);
     err.isValidation = true;
     throw err;
@@ -68,6 +86,7 @@ function decodeMemo(type, value) {
 
   if (t === "text") {
     if (typeof value !== "string") {
+      /** @type {import("./errors").ApiError} */
       const err = new Error("Missing memo value for text type");
       err.isValidation = true;
       throw err;
@@ -78,12 +97,14 @@ function decodeMemo(type, value) {
 
   if (t === "id") {
     if (typeof value !== "string") {
+      /** @type {import("./errors").ApiError} */
       const err = new Error("Missing memo value for id type");
       err.isValidation = true;
       throw err;
     }
     // Ensure it's a decimal string (unsigned 64-bit). We keep as string to avoid precision loss.
     if (!/^[0-9]+$/.test(value)) {
+      /** @type {import("./errors").ApiError} */
       const err = new Error("Invalid id memo value; expected unsigned integer string");
       err.isValidation = true;
       throw err;
@@ -94,6 +115,7 @@ function decodeMemo(type, value) {
   // hash or return - Horizon provides base64; present hex to developers
   if (t === "hash" || t === "return") {
     if (typeof value !== "string") {
+      /** @type {import("./errors").ApiError} */
       const err = new Error(`Missing memo value for ${t} type`);
       err.isValidation = true;
       throw err;
@@ -103,6 +125,7 @@ function decodeMemo(type, value) {
   }
 
   // Should not reach here
+  /** @type {import("./errors").ApiError} */
   const err = new Error(`Unsupported memo type: ${type}`);
   err.isValidation = true;
   throw err;
@@ -121,11 +144,12 @@ function decodeMemo(type, value) {
  *
  * @param {string} type - one of: none, text, id, hash, return
  * @param {string} [value] - the memo value to validate
- * @returns {{valid:boolean, type:string, value:string|null, byteLength:number, error:string|null, errors:string[]}}
+ * @returns {MemoValidation}
  * @throws {Error} when no type is supplied (flagged with `isValidation`, statusCode 400)
  */
 function validateMemo(type, value) {
   if (type === undefined || type === null || String(type).trim() === "") {
+    /** @type {import("./errors").ApiError} */
     const err = new Error("Missing memo type");
     err.statusCode = 400;
     err.isValidation = true;
