@@ -363,6 +363,25 @@ level >= 50 | stats count() as error_count
 **Problem:** Process memory grows with `LOG_LEVEL=debug` or `trace`.  
 **Solution:** Debug logs are normal; consider rotating logs or buffering to a file-based transport for production.
 
+## Hashing Account Addresses in Logs
+
+Set `LOG_HASH_ACCOUNTS=true` and `LOG_HASH_SECRET=<secret>` to avoid tying API
+logs to specific Stellar addresses while keeping requests correlatable.
+
+- Disabled by default. Enabling `LOG_HASH_ACCOUNTS=true` without
+  `LOG_HASH_SECRET` is a startup error.
+- Every `G...`, `M...` or `C...` address in a logged path, parameter or message
+  is replaced with `acct_<8 hex>`.
+- The token is the first 8 hex characters of HMAC-SHA256 of the address under a
+  key derived from `LOG_HASH_SECRET` and the current UTC date (`YYYY-MM-DD`).
+  Tokens therefore match within the same UTC day and change across days.
+- Only logs are transformed; HTTP responses are unaffected.
+- Non-address text is left untouched.
+
+```bash
+LOG_HASH_ACCOUNTS=true LOG_HASH_SECRET="a-long-random-secret" node src/index.js
+```
+
 ## Related Documentation
 
 - [Environment Configuration](./environment-configuration.md) — How to set `LOG_LEVEL` in `.env`

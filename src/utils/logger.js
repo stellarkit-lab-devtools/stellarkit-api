@@ -12,6 +12,10 @@
 const pino = require("pino");
 const cluster = require("cluster");
 const redactSeeds = require("./redactSeeds");
+const { assertLogHashConfig, createAccountHasher } = require("./hashAccounts");
+
+assertLogHashConfig();
+const accountHasher = createAccountHasher();
 
 const LOG_LEVEL = process.env.LOG_LEVEL || "info";
 const IS_PRODUCTION = process.env.NODE_ENV === "production";
@@ -42,7 +46,12 @@ const REDACT_PATHS = [
 ];
 
 const pinoConfig = {
-  hooks: { logMethod(args, method) { method.apply(this, args.map(redactSeeds)); } },
+  hooks: {
+    logMethod(args, method) {
+      const safeArgs = args.map(redactSeeds);
+      method.apply(this, accountHasher ? safeArgs.map(accountHasher) : safeArgs);
+    },
+  },
   level: LOG_LEVEL,
   enabled: true,
   redact: {
